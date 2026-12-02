@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\Lead;
 use App\Models\Proposal;
 use App\Services\AIService;
+use App\Services\LeadWorkAttendance;
+use App\Models\LeadTimeline;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -25,9 +27,9 @@ class ProposalController extends Controller
 
     // ── POST /api/leads/{lead}/proposals/generate ─────────────────────────────
 
-    public function generate(Request $request, Lead $lead): JsonResponse
+    public function generate(Request $request, Lead $lead, LeadWorkAttendance $attendance): JsonResponse
     {
-        $this->authorizeOrg($request, $lead);
+        $lead = $attendance->leadFor($request->user(), 'lead', $lead->id);
 
         $data = $request->validate([
             'notes' => ['required', 'string', 'min:20'],
@@ -35,6 +37,10 @@ class ProposalController extends Controller
         ]);
 
         $user = $request->user();
+        $key = $attendance->operationKey($request, $lead, 'proposal');
+        if ($key && ($event = LeadTimeline::query()->where('work_operation_key', $key)->first())) {
+            return $this->generatedResponse(Proposal::query()->where('organization_id', $lead->organization_id)->findOrFail($event->work_reference_id));
+        }
 
         // Load lead relations for prompt context
         $lead->load(['stage', 'pipeline']);
@@ -46,7 +52,7 @@ class ProposalController extends Controller
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
-        $proposal = Proposal::create([
+        $attributes = [
             'organization_id'    => $lead->organization_id,
             'lead_id'            => $lead->id,
             'created_by'         => $user->id,
@@ -56,8 +62,23 @@ class ProposalController extends Controller
             'content'            => $content,
             'status'             => 'draft',
             'valid_until'        => now()->addDays($content['validity_days'] ?? 30)->toDateString(),
-        ]);
+        ];
+        $proposal = $attendance->write(
+            $request, $lead, 'proposal',
+            fn ($event) => Proposal::query()->where('organization_id', $lead->organization_id)->findOrFail($event->work_reference_id),
+            function (Lead $locked, ?string $key) use ($attendance, $user, $attributes) {
+                $proposal = Proposal::create($attributes);
+                $attendance->record($locked, $user, 'proposal_created', 'Proposal created', 'proposal', $proposal->id, $key);
 
+                return $proposal;
+            },
+        );
+
+        return $this->generatedResponse($proposal);
+    }
+
+    private function generatedResponse(Proposal $proposal): JsonResponse
+    {
         return response()->json([
             'data'    => $this->formatProposal($proposal->load('createdBy')),
             'message' => 'Proposal generated successfully.',

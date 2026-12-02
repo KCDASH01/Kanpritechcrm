@@ -183,7 +183,7 @@ class IntegrationLeadService
             'client_type' => isset($data['client_type']) ? mb_strtoupper((string) $data['client_type']) : null,
             'business_type' => isset($data['business_type']) ? mb_strtoupper((string) $data['business_type']) : null,
             'market_type' => isset($data['market_type']) ? mb_strtoupper((string) $data['market_type']) : null,
-            'currency' => $data['currency'] ?? null,
+            ...(isset($data['currency']) ? ['currency' => $data['currency']] : []),
             'expected_value' => $data['expected_value'] ?? null,
             'external_lead_id' => $data['external_lead_id'] ?? null,
             'custom_fields' => [

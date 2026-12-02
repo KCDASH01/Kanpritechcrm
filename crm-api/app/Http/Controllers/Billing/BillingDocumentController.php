@@ -9,6 +9,7 @@ use App\Models\BillingProfile;
 use App\Models\Client;
 use App\Models\Deal;
 use App\Models\Lead;
+use App\Services\LeadWorkAttendance;
 use App\Services\Billing\BillingAuditService;
 use App\Services\Billing\BillingCalculationService;
 use App\Services\Billing\BillingNumberService;
@@ -87,17 +88,28 @@ class BillingDocumentController extends Controller
         return response()->json(['data' => $this->withDraftActions($billingDocument, $this->canChangeDrafts($request))]);
     }
 
-    public function store(Request $request): JsonResponse
+    public function store(Request $request, LeadWorkAttendance $attendance): JsonResponse
     {
         $this->require($request, 'create_draft');
         $data = $this->validateDocument($request);
+        $lead = $data['document_type'] === 'proforma'
+            ? $attendance->leadFor($request->user(), 'lead', $data['lead_id'] ?? null)
+            : null;
         if (! empty($data['idempotency_key']) && ($existing = BillingDocument::withTrashed()
             ->where('organization_id', $request->user()->organization_id)->where('idempotency_key', $data['idempotency_key'])->first())) {
             abort_if($existing->trashed(), 409, 'This billing draft was deleted.');
+            $this->assertVisible($request, $existing);
 
             return response()->json(['data' => $existing->load('items')]);
         }
-        $document = DB::transaction(function () use ($request, $data) {
+        $persist = function (?Lead $locked = null, ?string $key = null) use ($request, $data, $attendance) {
+            if ($locked && ! empty($data['idempotency_key']) && ($existing = BillingDocument::withTrashed()
+                ->where('organization_id', $locked->organization_id)->where('idempotency_key', $data['idempotency_key'])->first())) {
+                abort_if($existing->trashed(), 409, 'This billing draft was deleted.');
+                $this->assertVisible($request, $existing);
+
+                return $existing;
+            }
             [$relations, $snapshot, $assigned] = $this->resolveParties($request, $data);
             $calculation = $this->calculate($request, $data['items']);
             $profile = BillingProfile::where('organization_id', $request->user()->organization_id)->first();
@@ -115,9 +127,17 @@ class BillingDocumentController extends Controller
             ]));
             $this->replaceItems($document, $data['items'], $calculation['items'], $request);
             $this->audit->record($document->organization_id, $request->user(), 'document.created', $document, null, ['document_type' => $document->document_type], $request);
+            if ($locked) {
+                $attendance->record($locked, $request->user(), 'proforma_created', 'Proforma invoice created', 'billing_document', $document->id, $key);
+            }
 
             return $document;
-        });
+        };
+        $document = $lead ? $attendance->write(
+            $request, $lead, 'proforma',
+            fn ($event) => $this->scoped($request)->findOrFail($event->work_reference_id),
+            $persist,
+        ) : DB::transaction(fn () => $persist());
 
         return response()->json(['data' => $document->load('items')], 201);
     }

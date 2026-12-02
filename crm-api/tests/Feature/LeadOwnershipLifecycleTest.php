@@ -10,6 +10,7 @@ use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -155,6 +156,8 @@ class LeadOwnershipLifecycleTest extends TestCase
             $table->json('meta')->nullable();
             $table->timestamps();
         });
+        (require database_path('migrations/2026_12_02_000001_add_lead_work_to_timeline.php'))->up();
+        (require database_path('migrations/2026_12_02_000002_create_lead_work_sessions.php'))->up();
         Schema::create('activities', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('organization_id');
@@ -164,8 +167,11 @@ class LeadOwnershipLifecycleTest extends TestCase
             $table->unsignedBigInteger('subject_id')->nullable();
             $table->string('type')->nullable();
             $table->string('title')->nullable();
+            $table->text('description')->nullable();
             $table->dateTime('due_at')->nullable();
+            $table->dateTime('completed_at')->nullable();
             $table->boolean('is_done')->default(false);
+            $table->string('priority')->nullable();
             $table->timestamps();
             $table->softDeletes();
         });
@@ -196,6 +202,212 @@ class LeadOwnershipLifecycleTest extends TestCase
             'plan' => 'enterprise', 'status' => 'active', 'is_active' => true,
         ]);
         Sanctum::actingAs($this->owner);
+    }
+
+    public function test_lead_work_qualifies_only_meaningful_persisted_employee_activity(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        Sanctum::actingAs($this->employee);
+        $url = '/api/leads/'.$lead->id;
+        $headers = ['Idempotency-Key' => (string) Str::uuid()];
+        $this->getJson($url.'/timeline')->assertOk();
+        $this->putJson($url, ['first_name' => 'Edited'])->assertOk();
+        $this->putJson($url, ['status' => 'contacted'], $headers)->assertOk();
+        $this->putJson($url, ['status' => 'contacted'], $headers)->assertOk();
+        $this->putJson($url, ['status' => 'contacted'])->assertOk();
+        $this->putJson($url, ['status' => Lead::FUTURE_LEAD])->assertOk();
+
+        $events = DB::table('lead_timeline')->where('lead_id', $lead->id)->whereNotNull('work_type');
+        $this->assertSame(2, (clone $events)->count());
+        $this->assertSame(1, (clone $events)->distinct()->count('lead_id'));
+        $this->assertSame([$this->employee->id], (clone $events)->distinct()->pluck('user_id')->all());
+    }
+
+    public function test_an_ordinary_status_change_initializes_work_and_leaves_the_saved_queue_intact(): void
+    {
+        $first = $this->lead($this->employee, 'DOMESTIC');
+        $second = $this->lead($this->employee, 'INTERNATIONAL');
+        Sanctum::actingAs($this->employee);
+
+        $session = '/api/leads/work/session';
+        $this->putJson('/api/leads/'.$first->id, ['first_name' => 'Edited'])->assertOk();
+        $this->getJson($session)->assertOk()->assertJsonPath('data', null);
+        $this->putJson('/api/leads/'.$first->id, ['status' => 'contacted'])->assertOk();
+        $current = $this->getJson($session)->assertOk()
+            ->assertJsonPath('data.lead_id', $second->id)
+            ->assertJsonPath('data.total', 2)
+            ->assertJsonPath('data.completed', 1)->json('data');
+
+        $this->putJson('/api/leads/'.$first->id, ['status' => 'important', 'work_view' => ['market_type' => 'DOMESTIC']])->assertOk();
+        $this->getJson($session)->assertOk()
+            ->assertJsonPath('data.revision', $current['revision'])
+            ->assertJsonPath('data.lead_id', $second->id)
+            ->assertJsonPath('data.completed', 1);
+    }
+
+    public function test_the_first_work_action_counts_even_when_the_lead_leaves_the_saved_filter(): void
+    {
+        $first = $this->lead($this->employee, 'DOMESTIC');
+        $second = $this->lead($this->employee, 'DOMESTIC');
+        Sanctum::actingAs($this->employee);
+
+        $this->putJson('/api/leads/'.$first->id, [
+            'status' => 'contacted', 'work_view' => ['status' => 'new', 'work_sort' => 'oldest'],
+        ])->assertOk();
+        $this->getJson('/api/leads/work/session')->assertOk()
+            ->assertJsonPath('data.lead_id', $second->id)
+            ->assertJsonPath('data.total', 2)
+            ->assertJsonPath('data.completed', 1)
+            ->assertJsonPath('data.remaining', 1);
+    }
+
+    public function test_lead_work_credits_followup_completion_to_actor_only_once(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        $reminder = Activity::create([
+            'organization_id' => $this->organization->id, 'subject_type' => Lead::class, 'subject_id' => $lead->id,
+            'type' => 'task', 'title' => 'Follow up', 'due_at' => now(), 'created_by' => $this->owner->id,
+        ]);
+        Sanctum::actingAs($this->employee);
+        $url = '/api/activities/'.$reminder->id.'/done';
+        $this->patchJson($url)->assertOk();
+        $this->patchJson($url)->assertOk();
+        $event = DB::table('lead_timeline')->where('work_type', 'followup_completed')->sole();
+        $this->assertSame($this->employee->id, $event->user_id);
+        $this->assertSame($reminder->id, $event->work_reference_id);
+    }
+
+    public function test_lead_work_whatsapp_requires_confirmation_and_authorized_lead(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        $other = $this->lead($this->owner, 'DOMESTIC');
+        $headers = ['Idempotency-Key' => (string) Str::uuid()];
+        Sanctum::actingAs($this->employee);
+        $path = '/api/leads/'.$lead->id.'/work/whatsapp';
+        $this->postJson($path, [], $headers)->assertUnprocessable();
+        $this->postJson('/api/leads/'.$other->id.'/work/whatsapp', ['confirmed' => true], $headers)->assertNotFound();
+        $event = $this->postJson($path, ['confirmed' => true], $headers)->assertOk()->json('data.id');
+        $this->postJson($path, ['confirmed' => true], $headers)->assertOk()->assertJsonPath('data.id', $event);
+        $this->assertSame(1, DB::table('lead_timeline')->where('work_type', 'whatsapp_confirmed')->count());
+        $this->assertSame(1, DB::table('activities')->where('type', 'whatsapp')->count());
+    }
+
+    public function test_lead_work_session_resumes_across_pages_and_ignores_new_leads_and_reassignment(): void
+    {
+        $first = $this->lead($this->employee, 'DOMESTIC');
+        $second = $this->lead($this->employee, 'DOMESTIC');
+        $third = $this->lead($this->employee, 'DOMESTIC');
+        $this->lead($this->owner, 'DOMESTIC');
+        Sanctum::actingAs($this->employee);
+        $path = '/api/leads/work/session';
+        $this->getJson($path)->assertOk()->assertJsonPath('data', null);
+        $start = $this->postJson($path, ['action' => 'start', 'command_id' => (string) Str::uuid(),
+            'filters' => ['work_sort' => 'oldest', 'per_page' => 1]])->assertOk()
+            ->assertJsonPath('data.lead_id', $first->id)->assertJsonPath('data.total', 3)->json('data');
+        $this->putJson('/api/leads/'.$first->id.'/work/next', ['command_id' => (string) Str::uuid(),
+            'revision' => $start['revision']])->assertUnprocessable();
+        $save = ['command_id' => (string) Str::uuid(), 'revision' => $start['revision'], 'status' => 'contacted'];
+        $next = $this->putJson('/api/leads/'.$first->id.'/work/next', $save)->assertOk()
+            ->assertJsonPath('data.lead_id', $second->id)->assertJsonPath('data.page', 2)
+            ->assertJsonPath('data.completed', 1)->json('data');
+        $this->putJson('/api/leads/'.$first->id.'/work/next', $save)->assertOk()->assertJsonPath('data.revision', $next['revision']);
+        $this->postJson($path, ['action' => 'skip', 'command_id' => (string) Str::uuid(),
+            'revision' => $start['revision'], 'lead_id' => $second->id])->assertConflict();
+        $skipped = $this->postJson($path, ['action' => 'skip', 'command_id' => (string) Str::uuid(),
+            'revision' => $next['revision'], 'lead_id' => $second->id])->assertOk()
+            ->assertJsonPath('data.lead_id', $third->id)->assertJsonPath('data.completed', 1)->json('data');
+        $this->postJson($path, ['action' => 'pause', 'command_id' => (string) Str::uuid(),
+            'revision' => $skipped['revision']])->assertOk()->assertJsonPath('data.state', 'paused');
+        $third->update(['assigned_to' => $this->owner->id]);
+        $new = $this->lead($this->employee, 'DOMESTIC');
+        $new->forceFill(['created_at' => now()->addSecond()])->save();
+        $this->getJson($path)->assertOk()->assertJsonPath('data.lead_id', $second->id)
+            ->assertJsonPath('data.new_outside_queue', 1)->assertJsonPath('data.unavailable', 1);
+        $this->postJson($path, ['action' => 'resume', 'command_id' => (string) Str::uuid(), 'revision' => $start['revision']])
+            ->assertOk()->assertJsonPath('data.lead_id', $second->id)->assertJsonPath('data.state', 'active');
+        Sanctum::actingAs($this->owner);
+        $this->getJson($path.'?user_id='.$this->employee->id)->assertOk()->assertJsonPath('data', null);
+    }
+
+    public function test_lead_work_counts_compose_with_existing_filters_and_work_sort(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        $this->lead($this->employee, 'INTERNATIONAL');
+        Sanctum::actingAs($this->employee);
+        $this->putJson('/api/leads/'.$lead->id, ['status' => 'contacted'])->assertOk();
+        $this->getJson('/api/leads/work/summary?market_type=DOMESTIC')
+            ->assertOk()->assertJsonPath('data.counts.attended_today', 1)->assertJsonPath('data.counts.not_attended_today', 0)
+            ->assertJsonPath('data.last_attended.lead_id', $lead->id);
+        $this->getJson('/api/leads?include_work=1&work_activity=attended_today&work_sort=most_recently_attended&market_type=DOMESTIC')
+            ->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $lead->id)
+            ->assertJsonPath('data.0.work_attendance.state', 'attended');
+    }
+
+    public function test_lead_work_can_save_sort_before_starting_its_first_queue(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        Sanctum::actingAs($this->employee);
+        $path = '/api/leads/work/session';
+        $preferences = $this->postJson($path, ['action' => 'sort', 'sort' => 'oldest'])->assertOk()
+            ->assertJsonPath('data.preferred_sort', 'oldest')->assertJsonPath('data.state', 'preferences')->json('data');
+        $this->postJson($path, ['action' => 'start', 'revision' => $preferences['revision'], 'command_id' => (string) Str::uuid()])
+            ->assertOk()->assertJsonPath('data.filters.work_sort', 'oldest')->assertJsonPath('data.lead_id', $lead->id);
+    }
+
+    public function test_lead_work_report_counts_events_and_unique_leads_and_protects_employee_filters(): void
+    {
+        $lead = $this->lead($this->employee, 'DOMESTIC');
+        Sanctum::actingAs($this->employee);
+        $this->putJson('/api/leads/'.$lead->id, ['status' => 'contacted'])->assertOk();
+        $this->putJson('/api/leads/'.$lead->id, ['status' => Lead::FUTURE_LEAD])->assertOk();
+        $url = '/api/leads/work/report';
+        $this->getJson($url.'?employee_id='.$this->owner->id)->assertForbidden();
+        $this->getJson($url.'?period=today&market_type=DOMESTIC')->assertOk()
+            ->assertJsonPath('data.metrics.unique_attended', 1)->assertJsonPath('data.metrics.activities', 2)
+            ->assertJsonPath('data.employees.0.outcomes.contacted', 1)
+            ->assertJsonPath('data.employees.0.outcomes.future_lead', 1);
+        Sanctum::actingAs($this->owner);
+        $this->getJson($url.'?employee_id='.$this->employee->id)->assertOk()
+            ->assertJsonPath('data.employees.0.id', $this->employee->id);
+        $this->assertStringContainsString('Unique leads', $this->get($url.'/export')->assertOk()->streamedContent());
+    }
+
+    public function test_lead_work_report_uses_kolkata_midnight_boundary(): void
+    {
+        $this->organization->update(['timezone' => 'Asia/Kolkata']);
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-02 00:10:00', 'Asia/Kolkata'));
+        try {
+            $previous = $this->lead($this->employee, 'DOMESTIC');
+            $current = $this->lead($this->employee, 'DOMESTIC');
+            foreach ([[$previous, '2026-12-01 23:59:59'], [$current, '2026-12-02 00:00:00']] as [$lead, $at]) {
+                DB::table('lead_timeline')->insert(['organization_id' => $lead->organization_id, 'lead_id' => $lead->id,
+                    'user_id' => $this->employee->id, 'action' => 'status_changed', 'description' => 'Contacted',
+                    'work_type' => 'status_changed', 'work_to_status' => 'contacted', 'created_at' => $at]);
+            }
+            Sanctum::actingAs($this->employee);
+            $this->getJson('/api/leads?work_activity=attended_today')->assertOk()->assertJsonPath('data.0.id', $current->id)->assertJsonPath('meta.total', 1);
+            $this->getJson('/api/leads?work_activity=attended_yesterday')->assertOk()->assertJsonPath('data.0.id', $previous->id)->assertJsonPath('meta.total', 1);
+            $this->getJson('/api/leads/work/report?period=today')->assertOk()->assertJsonPath('data.metrics.first_activity', '2026-12-02T00:00:00+05:30');
+        } finally {
+            $this->travelBack();
+        }
+    }
+
+    public function test_lead_work_large_queue_keeps_membership_and_pagination_server_side(): void
+    {
+        $row = ['organization_id' => $this->organization->id, 'created_by' => $this->owner->id,
+            'assigned_to' => $this->employee->id, 'lead_date' => '2026-12-02', 'first_name' => 'Queue load',
+            'status' => 'new', 'source' => 'manual', 'market_type' => 'DOMESTIC', 'created_at' => now()];
+        for ($batch = 0; $batch < 100; $batch++) {
+            DB::table('leads')->insert(array_fill(0, 100, $row));
+        }
+        Sanctum::actingAs($this->employee);
+        $this->postJson('/api/leads/work/session', ['action' => 'start', 'command_id' => (string) Str::uuid(),
+            'filters' => ['work_sort' => 'oldest', 'market_type' => 'DOMESTIC']])
+            ->assertOk()->assertJsonPath('data.total', 10000)->assertJsonPath('data.position', 1)
+            ->assertJsonMissingPath('data.items');
+        $this->getJson('/api/leads?work_sort=oldest&market_type=DOMESTIC&page=400')
+            ->assertOk()->assertJsonPath('meta.total', 10000)->assertJsonCount(20, 'data');
     }
 
     public function test_future_lead_can_be_saved_filtered_exported_and_changed_again(): void
@@ -240,7 +452,8 @@ class LeadOwnershipLifecycleTest extends TestCase
             ->assertJsonPath('meta.per_page', 1)
             ->assertJsonPath('meta.summary.total', 3)
             ->assertJsonPath('meta.summary.domestic', 1)
-            ->assertJsonPath('meta.summary.international', 1);
+            ->assertJsonPath('meta.summary.international', 1)
+            ->assertJsonPath('meta.summary.unclassified', 1);
     }
 
     public function test_zero_lead_employee_has_zero_filtered_totals(): void

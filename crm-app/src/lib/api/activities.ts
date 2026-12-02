@@ -1,5 +1,6 @@
 import client from './client';
 import type { Activity, ApiResponse, PaginatedResponse } from '@/types';
+import type { LeadFilters } from './leads';
 
 export interface ActivityPayload {
   subject_type?: 'lead' | 'deal';
@@ -35,8 +36,9 @@ export const activitiesApi = {
   get: (id: number) =>
     client.get<ApiResponse<Activity>>(`/activities/${id}`).then((r) => r.data.data),
 
-  create: (payload: ActivityPayload) =>
-    client.post<ApiResponse<Activity>>('/activities', payload).then((r) => r.data.data),
+  create: (payload: ActivityPayload, work?: { view: LeadFilters; operationId: string }) =>
+    client.post<ApiResponse<Activity>>('/activities', work ? { ...payload, work_view: work.view } : payload,
+      work ? { headers: { 'Idempotency-Key': work.operationId } } : undefined).then((r) => r.data.data),
 
   update: (id: number, payload: Partial<ActivityPayload>) =>
     client.put<ApiResponse<Activity>>(`/activities/${id}`, payload).then((r) => r.data.data),

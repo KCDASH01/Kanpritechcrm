@@ -96,6 +96,8 @@ export function QuickLogForm({ leadId, leadName, lead }: Props) {
     qc.invalidateQueries({ queryKey: ['lead-activities', leadId] });
     qc.invalidateQueries({ queryKey: ['lead-notes',      leadId] });
     qc.invalidateQueries({ queryKey: ['lead-timeline',   leadId] });
+    qc.invalidateQueries({ queryKey: ['leads'] });
+    qc.invalidateQueries({ queryKey: ['lead-work'] });
   };
 
   const submitActivity = async (type: Exclude<FormType, 'note' | null>) => {

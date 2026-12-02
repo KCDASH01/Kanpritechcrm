@@ -25,6 +25,7 @@ use App\Http\Controllers\FollowUp\FollowUpController;
 use App\Http\Controllers\GeographicAnalytics\GeographicAnalyticsController;
 use App\Http\Controllers\Important\ImportantController;
 use App\Http\Controllers\Lead\LeadController;
+use App\Http\Controllers\Lead\LeadWorkController;
 use App\Http\Controllers\Lead\LeadImportController;
 use App\Http\Controllers\LeadIntegration\LeadIntegrationController;
 use App\Http\Controllers\LeadIntegration\OAuthController as LeadIntegrationOAuthController;
@@ -146,8 +147,16 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('leads/market-counts', [LeadController::class, 'marketCounts']);
         Route::get('leads/department-counts', [LeadController::class, 'departmentCounts']);
         Route::get('leads/catalogue-options', [LeadController::class, 'catalogueOptions']);
+        Route::get('leads/work/summary', [LeadWorkController::class, 'summary']);
+        Route::get('leads/work/report', [LeadWorkController::class, 'report']);
+        Route::get('leads/work/report/export', [LeadWorkController::class, 'export'])->middleware('business.only');
+        Route::get('leads/work/session', [LeadWorkController::class, 'session']);
+        Route::post('leads/work/session', [LeadWorkController::class, 'changeSession']);
         Route::post('leads/bulk-reassign', [LeadController::class, 'bulkReassign']);
         Route::get('leads/{lead}/timeline', [LeadController::class, 'timeline']);
+        Route::post('leads/{lead}/work/whatsapp', [LeadWorkController::class, 'confirmWhatsApp']);
+        Route::get('leads/{lead}/work/detail', [LeadWorkController::class, 'detail']);
+        Route::put('leads/{lead}/work/next', [LeadWorkController::class, 'saveAndNext']);
         Route::post('leads/{lead}/convert', [LeadController::class, 'convertToDeal']);
         Route::prefix('leads/imports')->middleware(['business.only', 'throttle:120,1,lead-import:'])->group(function () {
             Route::get('/', [LeadImportController::class, 'index']);

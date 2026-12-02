@@ -1,17 +1,19 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import { activitiesApi } from '@/lib/api/activities';
 import { Modal } from '@/components/ui/Modal';
 import type { Lead } from '@/types';
+import type { LeadFilters } from '@/lib/api/leads';
 
 interface Props {
   lead:          Lead;
   currentUserId: number;
   onClose:       () => void;
   onCreated:     () => void;
+  workView?: LeadFilters;
 }
 
 type Preset = '1h' | '3h' | '6h' | 'tmr' | '2d' | '1w' | 'custom';
@@ -48,12 +50,13 @@ function formatConfirm(datetimeLocal: string): string {
   });
 }
 
-export function ReminderModal({ lead, currentUserId, onClose, onCreated }: Props) {
+export function ReminderModal({ lead, currentUserId, onClose, onCreated, workView }: Props) {
   const [type, setType]           = useState<'call' | 'task'>('call');
   const [preset, setPreset]       = useState<Preset | null>(null);
   const [customDue, setCustomDue] = useState('');
   const [note, setNote]           = useState('');
   const [done, setDone]           = useState(false);
+  const pendingRequest = useRef<{ fingerprint: string; id: string } | null>(null);
 
   // Resolved datetime-local value
   const resolvedDueAt =
@@ -62,17 +65,22 @@ export function ReminderModal({ lead, currentUserId, onClose, onCreated }: Props
     '';
 
   const mutation = useMutation({
-    mutationFn: () =>
-      activitiesApi.create({
+    mutationFn: () => {
+      const fingerprint = JSON.stringify({ type, preset, customDue, note });
+      if (!pendingRequest.current || pendingRequest.current.fingerprint !== fingerprint) {
+        pendingRequest.current = { fingerprint, id: crypto.randomUUID() };
+      }
+      return activitiesApi.create({
         subject_type: 'lead',
         subject_id:   lead.id,
         type,
         title:        `Follow up with ${lead.full_name}`,
         description:  note.trim() || undefined,
-        due_at:       resolvedDueAt || undefined,
+        due_at:       resolvedDueAt ? new Date(resolvedDueAt).toISOString() : undefined,
         assigned_to:  lead.assigned_to?.id ?? currentUserId,
         priority:     'medium',
-      }),
+      }, workView ? { view: workView, operationId: pendingRequest.current.id } : undefined);
+    },
     onSuccess: () => { onCreated(); },
   });
 

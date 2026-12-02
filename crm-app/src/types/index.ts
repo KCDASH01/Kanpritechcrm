@@ -133,6 +133,14 @@ export interface Client {
 }
 
 export interface Lead {
+  work_attendance?: {
+    state: 'attended' | 'never_attended' | 'unknown';
+    at: string | null;
+    actor: string | null;
+    description: string | null;
+    status: string | null;
+    type: string | null;
+  };
   id: number;
   client_id?: number;
   client_type?: ClientType;

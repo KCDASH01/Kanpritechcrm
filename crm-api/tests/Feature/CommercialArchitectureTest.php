@@ -125,6 +125,7 @@ class CommercialArchitectureTest extends TestCase
             $t->json('meta')->nullable();
             $t->timestamps();
         });
+        (require database_path('migrations/2026_12_02_000001_add_lead_work_to_timeline.php'))->up();
         Schema::create('deals', function (Blueprint $t) {
             $t->id();
             $t->unsignedBigInteger('organization_id');

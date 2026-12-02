@@ -14,6 +14,8 @@ use App\Models\DealPayment;
 use App\Models\Department;
 use App\Models\Lead;
 use App\Models\LeadTimeline;
+use App\Services\LeadWorkAttendance;
+use App\Services\LeadWorkQuery;
 use App\Models\Notification;
 use App\Models\Pipeline;
 use App\Models\RecurringBusiness;
@@ -21,8 +23,6 @@ use App\Models\Stage;
 use App\Models\User;
 use App\Services\LeadAuthorizationService;
 use App\Services\LeadCreationService;
-use App\Services\LeadImports\ImportAccess;
-use App\Models\LeadImportRow;
 use App\Services\DealStatusService;
 use App\Services\RecurringRevenueService;
 use App\Services\LeadOwnershipService;
@@ -147,23 +147,40 @@ class LeadController extends Controller
 
     // ── GET /api/leads ────────────────────────────────────────────────────────
 
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, LeadWorkQuery $work): JsonResponse
     {
         $query = $this->filteredLeadQuery($request, $request->all());
         $summary = $this->leadSummary($request, clone $query);
 
-        $query->with(['stage', 'pipeline', 'assignedTo', 'createdBy', 'client', 'department'])
+        $query->select('leads.*')->with(['stage', 'pipeline', 'assignedTo', 'createdBy', 'client', 'department'])
             ->withCount('proposals');
 
-        $sortBy  = $request->input('sort_by', 'created_at');
-        $sortDir = $request->input('sort_dir', 'desc');
-        $allowed = ['created_at', 'lead_date', 'first_name', 'last_name', 'email', 'company', 'score', 'status'];
-
-        if (in_array($sortBy, $allowed)) {
-            $query->orderBy($sortBy, $sortDir === 'asc' ? 'asc' : 'desc');
+        $viewer = $request->user();
+        $filters = $request->all();
+        $query->orderByRaw($work->ordering($query, $viewer, $filters));
+        $includeWork = $request->boolean('include_work');
+        if ($includeWork) {
+            $query->selectSub($work->latest($viewer, $filters)->select('lead_timeline.id'), 'last_work_event_id');
         }
 
-        $leads = $query->paginate($request->input('per_page', 20));
+        $leads = $query->paginate(min(100, max(1, $request->integer('per_page', 20))));
+        if ($includeWork) {
+            $events = $work->events($viewer, $work->actor($viewer, $filters))
+                ->whereIn('id', $leads->pluck('last_work_event_id')->filter())->with('user:id,name')->get()->keyBy('id');
+            $coverage = $work->coverage($viewer);
+            foreach ($leads as $lead) {
+                $event = $events->get($lead->last_work_event_id);
+                $historyKnown = $coverage && $lead->created_at && $lead->created_at >= \Illuminate\Support\Carbon::parse($coverage);
+                $lead->setAttribute('work_attendance', [
+                    'state' => $event ? 'attended' : ($historyKnown ? 'never_attended' : 'unknown'),
+                    'at' => $event?->created_at?->toIso8601String(),
+                    'type' => $event?->work_type,
+                    'description' => $event?->description,
+                    'status' => $event?->work_to_status,
+                    'actor' => $viewer->isAdmin() ? $event?->user?->name : null,
+                ]);
+            }
+        }
 
         return response()->json([
             'data' => LeadResource::collection($leads),
@@ -275,7 +292,16 @@ class LeadController extends Controller
 
     // ── PUT /api/leads/{lead} ─────────────────────────────────────────────────
 
-    public function update(LeadRequest $request, Lead $lead): JsonResponse
+    public function update(LeadRequest $request, Lead $lead, LeadWorkAttendance $attendance): JsonResponse
+    {
+        return $attendance->write(
+            $request, $lead, 'update',
+            fn () => $this->updatedLeadResponse($lead),
+            fn (Lead $locked, ?string $key) => $this->updateLockedLead($request, $locked, $key),
+        );
+    }
+
+    private function updateLockedLead(LeadRequest $request, Lead $lead, ?string $operationKey): JsonResponse
     {
         $this->authorizeOrg($request, $lead);
 
@@ -324,12 +350,14 @@ class LeadController extends Controller
             if ($statusChanged) {
                 $from = $changed['status']['from'] === Lead::FUTURE_LEAD ? Lead::FUTURE_LEAD_LABEL : $changed['status']['from'];
                 $to = $changed['status']['to'] === Lead::FUTURE_LEAD ? Lead::FUTURE_LEAD_LABEL : $changed['status']['to'];
+                $work = LeadWorkAttendance::classification('status_changed', $changed);
                 LeadTimeline::log(
                     $lead,
                     'status_changed',
                     "Status changed from «{$from}» to «{$to}»",
                     $user->id,
-                    $changed
+                    $changed,
+                    $work ? $work + ['work_operation_key' => $operationKey] : [],
                 );
 
                 // Ringing / Important — log remark as activity description
@@ -452,10 +480,16 @@ class LeadController extends Controller
                 $lead->status,
                 $scheduleAt,
                 $remark,
-                $justSetScheduleStatus
+                $justSetScheduleStatus,
+                $justSetScheduleStatus ? null : $operationKey,
             );
         }
 
+        return $this->updatedLeadResponse($lead);
+    }
+
+    private function updatedLeadResponse(Lead $lead): JsonResponse
+    {
         return response()->json([
             'data'    => new LeadResource($lead->fresh(['stage', 'pipeline', 'assignedTo'])),
             'message' => 'Lead updated successfully.',
@@ -516,7 +550,15 @@ class LeadController extends Controller
 
     // ── POST /api/leads/{lead}/convert ────────────────────────────────────────
 
-    public function convertToDeal(Request $request, Lead $lead): JsonResponse
+    public function convertToDeal(Request $request, Lead $lead, LeadWorkAttendance $attendance): JsonResponse
+    {
+        return $attendance->write($request, $lead, 'convert',
+            fn () => response()->json(['message' => 'This lead has already been converted to a deal.'], 422),
+            fn (Lead $locked) => $this->convertLockedLead($request, $locked),
+        );
+    }
+
+    private function convertLockedLead(Request $request, Lead $lead): JsonResponse
     {
         $this->authorizeOrg($request, $lead);
 
@@ -676,7 +718,7 @@ class LeadController extends Controller
             'deal_created',
             "Converted to deal «{$deal->title}» by {$user->name}",
             $user->id,
-            ['deal_id' => $deal->id, 'deal_title' => $deal->title]
+            ['deal_id' => $deal->id, 'deal_title' => $deal->title, 'previous_status' => $oldStatus]
         );
 
         $oldStatusLabel = $oldStatus === Lead::FUTURE_LEAD ? Lead::FUTURE_LEAD_LABEL : $oldStatus;
@@ -723,6 +765,7 @@ class LeadController extends Controller
         string $scheduleAt,
         ?string $remark,
         bool $forceCreate,
+        ?string $operationKey,
     ): void {
         $isMeeting    = $status === 'meeting';
         $activityType = $isMeeting ? 'meeting' : 'task';
@@ -730,7 +773,8 @@ class LeadController extends Controller
         $title        = $isMeeting
             ? "Meeting with {$lead->full_name}"
             : "Follow up with {$lead->full_name}";
-        $dueAt = \Carbon\Carbon::parse($scheduleAt);
+        $dueAt = \Carbon\Carbon::parse($scheduleAt, $user->organization?->timezone ?: config('app.timezone'))
+            ->setTimezone(config('app.timezone'));
 
         $subjectTypes = ['lead', Lead::class];
 
@@ -769,23 +813,29 @@ class LeadController extends Controller
                 $updates['description'] = $remark;
             }
 
-            $activity->update($updates);
+            $activity->fill($updates);
+            if (! $activity->isDirty()) {
+                return;
+            }
+            $activity->save();
             $activity->refresh();
 
             $this->retireStaleScheduledActivities($lead, $activityType, $activity->id);
 
+            $meta = [
+                'activity_id' => $activity->id,
+                'due_at' => $activity->due_at->toIso8601String(),
+                'type' => $activityType,
+                'remark' => $remark,
+                'rescheduled' => true,
+            ];
             LeadTimeline::log(
                 $lead,
                 'activity_scheduled',
                 "{$label} rescheduled for " . $activity->due_at->format('d M Y, h:i A'),
                 $user->id,
-                [
-                    'activity_id' => $activity->id,
-                    'due_at'      => $activity->due_at->toIso8601String(),
-                    'type'        => $activityType,
-                    'remark'      => $remark,
-                    'rescheduled' => true,
-                ]
+                $meta,
+                LeadWorkAttendance::classification('activity_scheduled', $meta) + ['work_operation_key' => $operationKey],
             );
 
             $lead->touch();
@@ -811,97 +861,44 @@ class LeadController extends Controller
 
         $verb = $wasCompleted ? 'rescheduled' : 'scheduled';
 
+        $action = $wasCompleted ? 'activity_scheduled' : 'followup_created';
+        $meta = [
+            'activity_id' => $activity->id,
+            'due_at' => $activity->due_at->toIso8601String(),
+            'type' => $activityType,
+            'remark' => $remark,
+            'rescheduled' => $wasCompleted,
+        ];
         LeadTimeline::log(
             $lead,
-            $wasCompleted ? 'activity_scheduled' : 'followup_created',
+            $action,
             "{$label} {$verb} for " . $activity->due_at->format('d M Y, h:i A'),
             $user->id,
-            [
-                'activity_id' => $activity->id,
-                'due_at'      => $activity->due_at->toIso8601String(),
-                'type'        => $activityType,
-                'remark'      => $remark,
-                'rescheduled' => $wasCompleted,
-            ]
+            $meta,
+            LeadWorkAttendance::classification($action, $meta) + ['work_operation_key' => $operationKey],
         );
     }
 
     private function filteredLeadQuery(Request $request, array $filters): Builder
     {
-        $query = Lead::query()->where('leads.organization_id', $this->orgId($request));
-        if (array_key_exists('import_id', $filters)) {
-            $validated = $request->validate(['import_id' => ['required', 'integer', 'min:1']]);
-            $access = app(ImportAccess::class);
-            abort_unless($access->canImport($request->user()), 403, 'Lead import requires an active Business or Enterprise membership.');
-            $import = $access->visible($request->user())->findOrFail($validated['import_id']);
-            $query->whereIn('leads.id', LeadImportRow::where('lead_import_id', $import->id)
-                ->where('status', 'created')->select('lead_id'));
-        }
-
-        if ($request->user()->isEmployee()) {
-            $query->where('leads.assigned_to', $request->user()->id);
-        }
-
-        if ($search = ($filters['search'] ?? null)) {
-            $query->where(function ($q) use ($search) {
-                $q->where('leads.first_name', 'like', "%{$search}%")
-                    ->orWhere('leads.last_name', 'like', "%{$search}%")
-                    ->orWhere('leads.email', 'like', "%{$search}%")
-                    ->orWhere('leads.company', 'like', "%{$search}%")
-                    ->orWhere('leads.phone', 'like', "%{$search}%");
-            });
-        }
-
-        foreach (['status', 'source', 'types', 'client_type', 'business_type', 'market_type'] as $field) {
-            if ($value = ($filters[$field] ?? null)) {
-                $query->where("leads.{$field}", $value);
-            }
-        }
-        foreach (['stage_id', 'pipeline_id', 'client_id'] as $field) {
-            if ($value = ($filters[$field] ?? null)) {
-                $query->where("leads.{$field}", $value);
-            }
-        }
-
-        if (filter_var($filters['unassigned'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
-            $query->whereNull('leads.assigned_to');
-        } elseif (! empty($filters['assigned_to'])) {
-            $query->where('leads.assigned_to', (int) $filters['assigned_to']);
-        }
-
-        if ($dateFrom = ($filters['date_from'] ?? null)) {
-            $query->whereDate('leads.lead_date', '>=', $dateFrom);
-        }
-        if ($dateTo = ($filters['date_to'] ?? null)) {
-            $query->whereDate('leads.lead_date', '<=', $dateTo);
-        }
-
-        if ($departmentId = ($filters['department_id'] ?? null)) {
-            abort_unless($request->user()->isOwner(), 403, 'You are not allowed to filter leads by department.');
-            $departmentExists = Department::query()
-                ->whereKey($departmentId)
-                ->where('organization_id', $this->orgId($request))
-                ->exists();
-            abort_unless($departmentExists, 422, 'Invalid department.');
-            $query->whereHas('assignedTo.departments', fn ($q) => $q->where('departments.id', $departmentId));
-        }
-
-        return $query;
+        return app(LeadWorkQuery::class)->filtered($request->user(), $filters);
     }
 
     private function leadSummary(Request $request, Builder $query): array
     {
-        $marketCounts = (clone $query)
-            ->whereIn('leads.market_type', ['DOMESTIC', 'INTERNATIONAL'])
-            ->select('leads.market_type', DB::raw('COUNT(DISTINCT leads.id) as leads_count'))
-            ->groupBy('leads.market_type')
-            ->pluck('leads_count', 'market_type');
+        $marketCounts = (clone $query)->selectRaw(
+            'COUNT(DISTINCT leads.id) as total, '
+            .'COUNT(DISTINCT CASE WHEN leads.market_type = ? THEN leads.id END) as domestic, '
+            .'COUNT(DISTINCT CASE WHEN leads.market_type = ? THEN leads.id END) as international',
+            ['DOMESTIC', 'INTERNATIONAL'],
+        )->toBase()->first();
 
         $summary = [
-            'total' => (clone $query)->distinct('leads.id')->count('leads.id'),
-            'domestic' => (int) ($marketCounts['DOMESTIC'] ?? 0),
-            'international' => (int) ($marketCounts['INTERNATIONAL'] ?? 0),
+            'total' => (int) $marketCounts->total,
+            'domestic' => (int) $marketCounts->domestic,
+            'international' => (int) $marketCounts->international,
         ];
+        $summary['unclassified'] = $summary['total'] - $summary['domestic'] - $summary['international'];
 
         if ($request->user()->isOwner()
             && empty($request->input('assigned_to'))

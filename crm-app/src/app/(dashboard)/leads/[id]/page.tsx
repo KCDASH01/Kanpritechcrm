@@ -6,8 +6,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { leadsApi, type LeadPayload, type ConvertPayload } from '@/lib/api/leads';
 import { activitiesApi } from '@/lib/api/activities';
 import { notesApi } from '@/lib/api/notes';
-import { toWhatsAppNumber } from '@/lib/phone';
-import { whatsappTemplatesApi } from '@/lib/api/whatsappTemplates';
+import { LeadWhatsAppModal } from '@/components/leads/LeadWhatsAppModal';
 import { pipelinesApi } from '@/lib/api/pipelines';
 import { LeadInfoCard } from '@/components/leads/LeadInfoCard';
 import { StatusStepperCard } from '@/components/leads/StatusStepperCard';
@@ -92,43 +91,10 @@ export default function LeadDetailPage() {
 
   const [convertOpen, setConvertOpen] = useState(false);
   const [waOpen, setWaOpen]           = useState(false);
-  const [waSending, setWaSending]     = useState(false);
   const [assignToast, setAssignToast] = useState<string | null>(null);
   const [scheduleStatus, setScheduleStatus] = useState<ScheduledLeadStatus | null>(null);
   const [remarkStatus, setRemarkStatus] = useState<RemarkLeadStatus | null>(null);
   const [phoneError, setPhoneError]   = useState<string | null>(null);
-
-  const { data: waTemplates } = useQuery({
-    queryKey: ['whatsapp-templates'],
-    queryFn:  whatsappTemplatesApi.list,
-    staleTime: 10 * 60_000,
-    enabled:  waOpen,
-  });
-
-  const handleWaSend = async (tpl: string) => {
-    if (!lead?.phone) return;
-    const msg = tpl.replace(/\{\{name\}\}/g, lead.full_name).replace(/\{\{company\}\}/g, lead.company ?? '');
-    const num = toWhatsAppNumber(lead.phone);
-    window.open(`https://wa.me/${num}?text=${encodeURIComponent(msg)}`, '_blank');
-    setWaSending(true);
-    try {
-      await activitiesApi.create({
-        subject_type: 'lead',
-        subject_id:   lead.id,
-        type:         'whatsapp',
-        title:        `WhatsApp sent to ${lead.full_name}`,
-        description:  msg,
-        due_at:       new Date().toISOString(),
-        assigned_to:  lead.assigned_to?.id,
-        priority:     'low',
-        is_done:      true,
-      });
-      qc.invalidateQueries({ queryKey: ['lead-activities', lead.id] });
-      setWaOpen(false);
-    } finally {
-      setWaSending(false);
-    }
-  };
 
   // ── Queries ────────────────────────────────────────────────────────────────
   const { data: pipelines } = useQuery({
@@ -165,6 +131,7 @@ export default function LeadDetailPage() {
   const invalidateLead = () => {
     qc.invalidateQueries({ queryKey: ['lead', leadId] });
     qc.invalidateQueries({ queryKey: ['lead-timeline', leadId] });
+    qc.invalidateQueries({ queryKey: ['lead-work'] });
   };
 
   const updateMutation = useMutation({
@@ -197,7 +164,11 @@ export default function LeadDetailPage() {
 
   const deleteMutation = useMutation({
     mutationFn: () => leadsApi.delete(leadId),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['leads'] }); router.push(leadsReturnUrl()); },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['leads'] });
+      qc.invalidateQueries({ queryKey: ['lead-work'] });
+      router.push(leadsReturnUrl());
+    },
     onError: (err: unknown) => {
       const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message;
       alert(msg ?? 'Failed to delete lead.');
@@ -292,38 +263,13 @@ export default function LeadDetailPage() {
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/></svg>
                   WhatsApp
                 </button>
-                <AnimatePresence>
-                  {waOpen && (
-                    <motion.div
-                      initial={{ opacity: 0, y: -4, scale: 0.97 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -4, scale: 0.97 }}
-                      transition={{ type: 'spring', damping: 30, stiffness: 400 }}
-                      className="absolute right-0 top-full mt-2 w-80 bg-white border border-gray-100 rounded-2xl shadow-xl shadow-black/10 z-50 p-3 space-y-2"
-                    >
-                      <p className="text-[11px] text-gray-400 font-medium px-1 pb-1 border-b border-gray-100">Select a template:</p>
-                      {!waTemplates ? (
-                        <div className="space-y-1.5">
-                          {[...Array(3)].map((_, i) => <div key={i} className="skeleton h-9 rounded-xl" />)}
-                        </div>
-                      ) : waTemplates.length === 0 ? (
-                        <p className="text-xs text-gray-400 text-center py-2">No templates. Ask admin to add some.</p>
-                      ) : waTemplates.map((tpl) => (
-                        <button
-                          key={tpl.id}
-                          disabled={waSending}
-                          onClick={() => handleWaSend(tpl.message)}
-                          className="w-full text-left p-2.5 border border-gray-100 rounded-xl hover:border-green-300 hover:bg-green-50 transition-all text-xs text-gray-700 disabled:opacity-50"
-                        >
-                          <span className="text-green-500 mr-1">💬</span>
-                          <span className="font-semibold text-green-700 mr-1">[{tpl.name}]</span>
-                          {tpl.message.replace(/\{\{name\}\}/g, lead.full_name).replace(/\{\{company\}\}/g, lead.company ?? '')}
-                        </button>
-                      ))}
-                      <button onClick={() => setWaOpen(false)} className="w-full text-xs text-gray-400 hover:text-gray-600 py-1">Cancel</button>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+                {waOpen && <LeadWhatsAppModal lead={lead} onClose={() => setWaOpen(false)} onSent={() => {
+                  qc.invalidateQueries({ queryKey: ['leads'] });
+                  qc.invalidateQueries({ queryKey: ['lead-work'] });
+                  qc.invalidateQueries({ queryKey: ['lead-activities', lead.id] });
+                  qc.invalidateQueries({ queryKey: ['lead-timeline', lead.id] });
+                  setWaOpen(false);
+                }} />}
               </div>
             )}
             {lead.status !== 'converted' && (

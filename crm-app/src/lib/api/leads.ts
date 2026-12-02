@@ -25,6 +25,7 @@ export interface LeadListSummary {
   total: number;
   domestic: number;
   international: number;
+  unclassified?: number;
   departments?: LeadDepartmentCount[];
 }
 
@@ -57,11 +58,76 @@ export interface LeadFilters {
   market_type?: string;
   date_from?: string;
   date_to?: string;
+  work_activity?: string;
+  activity_from?: string;
+  activity_to?: string;
+  work_sort?: string;
+  include_work?: boolean;
   sort_by?: string;
   sort_dir?: 'asc' | 'desc';
   per_page?: number;
   page?: number;
 }
+
+export interface LeadWorkSession {
+  state: 'preferences' | 'active' | 'paused' | 'completed';
+  revision: number;
+  filters: LeadFilters;
+  preferred_sort: string | null;
+  lead_id: number | null;
+  position: number | null;
+  page: number | null;
+  total: number;
+  completed: number;
+  remaining: number;
+  unavailable: number;
+  new_outside_queue: number;
+}
+
+export interface LeadWorkSummary {
+  counts: Record<string, number>;
+  timezone: string;
+  last_attended: { lead_id: number; lead_name: string; at: string; type: string; description: string; status: string | null } | null;
+}
+
+export interface LeadWorkDetail {
+  lead: Lead;
+  notes: { id: number; content: string; created_at: string }[];
+  followup: { title: string; at: string } | null;
+  last_attended_at: string | null;
+  timezone: string;
+}
+
+export interface LeadWorkReportFilters {
+  period: string;
+  date_from?: string;
+  date_to?: string;
+  employee_id?: number;
+  department_id?: number;
+  market_type?: string;
+}
+
+export interface LeadWorkReportData {
+  timezone: string;
+  from: string;
+  to: string;
+  metrics: Record<string, number | string | null>;
+  employees: { id: number; name: string; activities: number; unique_leads: number; outcomes: Record<string, number> }[];
+}
+
+export const leadWorkApi = {
+  summary: (params: LeadFilters) => client.get<{ data: LeadWorkSummary }>('/leads/work/summary', { params }).then((r) => r.data.data),
+  session: () => client.get<{ data: LeadWorkSession | null }>('/leads/work/session').then((r) => r.data.data),
+  changeSession: (data: { action: 'start' | 'resume' | 'pause' | 'reset' | 'previous' | 'skip' | 'advance' | 'sort'; revision?: number; lead_id?: number; command_id?: string; filters?: LeadFilters; sort?: string | null; confirmed?: boolean }) =>
+    client.post<{ data: LeadWorkSession | null }>('/leads/work/session', data).then((r) => r.data.data),
+  detail: (id: number) => client.get<{ data: LeadWorkDetail }>(`/leads/${id}/work/detail`).then((r) => r.data.data),
+  saveNext: (id: number, data: { revision: number; command_id: string; status?: string; lost_reason?: string; schedule_at?: string; conversation_note?: string }) =>
+    client.put<{ data: LeadWorkSession }>(`/leads/${id}/work/next`, data).then((r) => r.data.data),
+  report: (params: LeadWorkReportFilters) =>
+    client.get<{ data: LeadWorkReportData }>('/leads/work/report', { params }).then((r) => r.data.data),
+  exportReport: (params: LeadWorkReportFilters) =>
+    client.get<Blob>('/leads/work/report/export', { params, responseType: 'blob' }).then((r) => r.data),
+};
 
 export interface LeadPayload {
   catalogue_item_id?: number | null;
@@ -171,15 +237,20 @@ export const leadsApi = {
   create: (payload: LeadPayload) =>
     client.post<ApiResponse<Lead>>('/leads', payload).then((r) => r.data.data),
 
-  update: (id: number, payload: Partial<LeadPayload>) =>
-    client.put<ApiResponse<Lead>>(`/leads/${id}`, payload).then((r) => r.data.data),
+  update: (id: number, payload: Partial<LeadPayload>, work?: { view: LeadFilters; operationId: string }) =>
+    client.put<ApiResponse<Lead>>(`/leads/${id}`, work ? { ...payload, work_view: work.view } : payload,
+      work ? { headers: { 'Idempotency-Key': work.operationId } } : undefined).then((r) => r.data.data),
 
   delete: (id: number) =>
     client.delete(`/leads/${id}`).then((r) => r.data),
 
   timeline: (id: number) =>
     client.get<{ data: LeadTimelineEntry[] }>(`/leads/${id}/timeline`).then((r) => r.data.data),
+  confirmWhatsApp: (id: number, message: string, operationId: string, view?: LeadFilters) =>
+    client.post(`/leads/${id}/work/whatsapp`, { confirmed: true, message, work_view: view }, {
+      headers: { 'Idempotency-Key': operationId },
+    }),
 
-  convertToDeal: (id: number, payload: ConvertPayload) =>
-    client.post<ConvertToDealResponse>(`/leads/${id}/convert`, payload).then((r) => r.data),
+  convertToDeal: (id: number, payload: ConvertPayload, view?: LeadFilters) =>
+    client.post<ConvertToDealResponse>(`/leads/${id}/convert`, { ...payload, work_view: view }).then((r) => r.data),
 };

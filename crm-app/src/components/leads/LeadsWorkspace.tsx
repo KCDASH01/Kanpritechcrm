@@ -6,15 +6,17 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { motion, AnimatePresence } from 'framer-motion';
-import { leadsApi, type LeadPayload, type LeadTimelineEntry, type ConvertPayload, type LeadFilters, type LeadListResponse } from '@/lib/api/leads';
-import { activitiesApi } from '@/lib/api/activities';
+import { leadsApi, leadWorkApi, type LeadWorkSession, type LeadPayload, type LeadTimelineEntry, type ConvertPayload, type LeadFilters, type LeadListResponse } from '@/lib/api/leads';
+import { LeadWhatsAppModal } from '@/components/leads/LeadWhatsAppModal';
+import { LeadWorkSummary, LastAttendedCell, workActivityOptions, workSortOptions } from '@/components/leads/LeadWorkSummary';
+import { LeadWorkMode } from '@/components/leads/LeadWorkMode';
+import { LeadWorkReport } from '@/components/leads/LeadWorkReport';
+import { billingInvoicingApi } from '@/lib/api/billingInvoicing';
 import { pipelinesApi } from '@/lib/api/pipelines';
 import { employeesApi } from '@/lib/api/employees';
 import { useAuthStore } from '@/store/authStore';
 import { getLimits } from '@/lib/planLimits';
 import { PlanLimitBar } from '@/components/ui/PlanLimitBar';
-import { toWhatsAppNumber } from '@/lib/phone';
-import { whatsappTemplatesApi } from '@/lib/api/whatsappTemplates';
 import { subscriptionApi } from '@/lib/api/subscription';
 import type { Lead } from '@/types';
 import { Modal } from '@/components/ui/Modal';
@@ -710,102 +712,6 @@ function LostReasonModal({ lead, onClose, onConfirm, saving }: {
 }
 
 // ── WhatsApp Template Modal ───────────────────────────────────────────────────
-function WhatsAppModal({ lead, userId, onClose, onSent }: {
-  lead: Lead;
-  userId: number;
-  onClose: () => void;
-  onSent: () => void;
-}) {
-  const [sending, setSending] = useState(false);
-
-  const { data: templates, isLoading: tplLoading } = useQuery({
-    queryKey: ['whatsapp-templates'],
-    queryFn:  whatsappTemplatesApi.list,
-    staleTime: 10 * 60_000,
-  });
-
-  const renderMsg = (msg: string) =>
-    msg.replace(/\{\{name\}\}/g, lead.full_name)
-       .replace(/\{\{company\}\}/g, lead.company ?? '');
-
-  const handleSend = async (rawMsg: string) => {
-    if (!lead.phone) return;
-    const msg = renderMsg(rawMsg);
-    const num = toWhatsAppNumber(lead.phone);
-    window.open(`https://wa.me/${num}?text=${encodeURIComponent(msg)}`, '_blank');
-
-    setSending(true);
-    try {
-      await activitiesApi.create({
-        subject_type: 'lead',
-        subject_id:   lead.id,
-        type:         'whatsapp',
-        title:        `WhatsApp sent to ${lead.full_name}`,
-        description:  msg,
-        due_at:       new Date().toISOString(),
-        assigned_to:  lead.assigned_to?.id ?? userId,
-        priority:     'low',
-        is_done:      true,
-      });
-      onSent();
-    } finally {
-      setSending(false);
-    }
-  };
-
-  return (
-    <Modal open onClose={onClose} title={`WhatsApp — ${lead.full_name}`} maxWidth="max-w-md">
-      <div className="space-y-3">
-        {!lead.phone ? (
-          <div className="bg-amber-50 border border-amber-200 text-amber-700 rounded-xl px-4 py-3 text-sm">
-            No phone number on record for this lead.
-          </div>
-        ) : tplLoading ? (
-          <div className="space-y-2">
-            {[...Array(4)].map((_, i) => (
-              <div key={i} className="skeleton h-12 rounded-xl" />
-            ))}
-          </div>
-        ) : !templates || templates.length === 0 ? (
-          <div className="bg-gray-50 border border-gray-200 text-gray-500 rounded-xl px-4 py-3 text-sm text-center">
-            No WhatsApp templates configured.<br/>
-            <span className="text-xs text-gray-400">Ask your admin to add templates in the Admin Dashboard.</span>
-          </div>
-        ) : (
-          <>
-            <p className="text-xs text-gray-400">Select a message template to open WhatsApp and log the activity:</p>
-            <div className="space-y-2">
-              {templates.map((tpl) => (
-                <button
-                  key={tpl.id}
-                  disabled={sending}
-                  onClick={() => handleSend(tpl.message)}
-                  className="w-full text-left p-3 border border-gray-200 rounded-xl hover:border-green-400 hover:bg-green-50 transition-all text-sm disabled:opacity-50 group"
-                >
-                  <div className="flex items-start gap-2">
-                    <span className="text-green-600 shrink-0 mt-0.5">💬</span>
-                    <div className="min-w-0">
-                      <p className="text-[10px] font-semibold text-green-700 uppercase tracking-wide mb-0.5">{tpl.name}</p>
-                      <p className="text-gray-700 leading-relaxed">{renderMsg(tpl.message)}</p>
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-        <button
-          onClick={onClose}
-          className="w-full border border-gray-200 text-gray-600 py-2 rounded-xl text-sm hover:bg-gray-50 transition-colors"
-        >
-          Cancel
-        </button>
-      </div>
-    </Modal>
-  );
-}
-
-// ── Actions dropdown per row ──────────────────────────────────────────────────
 function ActionsMenu({ lead, onEdit, onDelete, onView, onConvert, onChangeStatus, onReminder, onWhatsApp, onProposal, canEdit, canDelete }: {
   lead: Lead;
   onEdit: () => void;
@@ -1138,6 +1044,20 @@ export default function LeadsPage() {
     isManager || (isEmployee() && lead.assigned_to?.id === user?.id);
 
   const searchParams = useSearchParams();
+  const workActivity = searchParams.get('work_activity') ?? '';
+  const activityFrom = searchParams.get('activity_from') ?? '';
+  const activityTo = searchParams.get('activity_to') ?? '';
+  const workScope = [user?.organization?.id, user?.id, user?.role];
+  const workSessionKey = ['lead-work', 'session', ...workScope];
+  const workSession = useQuery({ queryKey: workSessionKey, queryFn: leadWorkApi.session, enabled: !!user?.id });
+  const workSort = searchParams.get('work_sort') ?? workSession.data?.preferred_sort ?? '';
+  const [workNotice, setWorkNotice] = useState('');
+  const [resumeLeadId, setResumeLeadId] = useState<number | null>(null);
+  const [resumeFocusPending, setResumeFocusPending] = useState(false);
+  const [workModeOpen, setWorkModeOpen] = useState(false);
+  const [workReportOpen, setWorkReportOpen] = useState(false);
+  const workBillingPermissions = useQuery({ queryKey: ['billing-invoicing-permissions'], queryFn: billingInvoicingApi.permissions,
+    enabled: workModeOpen && !!user?.id });
 
   const search           = searchParams.get('search') ?? '';
   const statusFilter     = searchParams.get('status') ?? '';
@@ -1231,17 +1151,74 @@ export default function LeadsPage() {
     department_id: showDepartmentFilters && departmentFilter ? Number(departmentFilter) : undefined,
     assigned_to:   assignedToFilter,
     unassigned:    unassignedFilter || undefined,
+    work_activity: workActivity || undefined,
+    activity_from: activityFrom || undefined,
+    activity_to: activityTo || undefined,
+    work_sort: workSort || undefined,
+    include_work: true,
     page,
   };
+  const { page: _page, include_work: _includeWork, ...workView } = listFilters;
+  const { work_activity: _activity, activity_from: _activityFrom, activity_to: _activityTo, work_sort: _sort, ...summaryFilters } = workView;
+  const workSummary = useQuery({ queryKey: ['lead-work', 'summary', ...workScope, summaryFilters],
+    queryFn: () => leadWorkApi.summary(summaryFilters), enabled: !!user?.id });
+
+  function restoreWork(session: LeadWorkSession) {
+    setWorkNotice(session.state === 'completed' ? 'All eligible leads in this saved queue have been attended or are no longer available.' : '');
+    if (!session.lead_id || !session.page) return;
+    const { assigned_to, department_id, unassigned, per_page: _perPage, ...filters } = session.filters;
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+    }
+    // An empty sort preserves the original default even if the personal preference changed later.
+    if (!params.has('work_sort')) params.set('work_sort', '');
+    if (isManager && assigned_to === user?.id) params.set('view', 'mine');
+    else if (isManager && (assigned_to || unassigned)) params.set('member', unassigned ? 'unassigned' : String(assigned_to));
+    if (department_id) params.set('department', String(department_id));
+    params.set('page', String(session.page));
+    setResumeLeadId(session.lead_id);
+    setResumeFocusPending(true);
+    router.replace(`/leads?${params}`, { scroll: false });
+  }
+
+  const changeWork = useMutation({
+    mutationFn: leadWorkApi.changeSession,
+    onSuccess: (session, command) => {
+      qc.setQueryData(workSessionKey, session);
+      if (command.action === 'resume' && !workModeOpen) {
+        if (session && session.state !== 'preferences') restoreWork(session);
+        else setWorkNotice('No saved work session. Choose Start Work to begin.');
+      }
+      if (command.action === 'start' || command.action === 'reset') setWorkModeOpen(true);
+    },
+    onError: (error) => {
+      setWorkNotice((error as { response?: { data?: { message?: string } } }).response?.data?.message || 'Could not update the work session. Try again.');
+      void qc.invalidateQueries({ queryKey: workSessionKey });
+    },
+  });
+
+  function workCommand(action: 'start' | 'resume' | 'reset') {
+    const saved = workSession.data;
+    if (action === 'resume' && (!saved || saved.state === 'preferences')) {
+      setWorkNotice('No saved work session. Choose Start Work to begin.');
+      return;
+    }
+    if (action === 'reset' && !window.confirm('Replace this work queue with the current Leads view?')) return;
+    setWorkNotice('');
+    changeWork.mutate({ action, revision: saved?.revision, filters: action === 'resume' ? undefined : workView,
+      confirmed: action === 'reset' ? true : undefined, command_id: crypto.randomUUID() });
+  }
 
   const hasActiveFilters = !!(
-    search || statusFilter || typeFilter || clientTypeFilter || businessTypeFilter || marketTypeFilter || teamMemberFilter || dateFromFilter || dateToFilter || departmentFilter || presetClientId || importId
+    search || statusFilter || typeFilter || clientTypeFilter || businessTypeFilter || marketTypeFilter || teamMemberFilter || dateFromFilter || dateToFilter || departmentFilter || presetClientId || importId || workActivity || activityFrom || activityTo
   );
 
   const clearAllFilters = () =>
     updateParams({
       search: null, status: null, types: null, client_type: null, business_type: null, market_type: null, member: null,
       client_id: null, import_id: null, date_from: null, date_to: null, department: null, page: null,
+      work_activity: null, activity_from: null, activity_to: null,
     });
 
   const { data: liveSub } = useQuery({
@@ -1251,11 +1228,19 @@ export default function LeadsPage() {
   });
 
   const importSubscription = liveSub ?? user?.subscription;
-  const { data, isLoading, isFetching } = useQuery({
-    queryKey: importId ? ['leads', listFilters, user?.organization?.id, user?.id] : ['leads', listFilters],
+  const leadListKey = ['leads', listFilters, ...workScope];
+  const { data, isLoading, isFetching, isPlaceholderData } = useQuery({
+    queryKey: leadListKey,
     queryFn:  () => leadsApi.list(listFilters),
     placeholderData: keepPreviousData,
   });
+  useEffect(() => {
+    if (!resumeFocusPending || !resumeLeadId || isFetching || isPlaceholderData || !data?.data.some((lead) => lead.id === resumeLeadId)) return;
+    const row = document.getElementById(`lead-row-${resumeLeadId}`);
+    row?.scrollIntoView({ block: 'center' });
+    row?.focus({ preventScroll: true });
+    setResumeFocusPending(false);
+  }, [data, isFetching, isPlaceholderData, resumeFocusPending, resumeLeadId]);
 
   useEffect(() => {
     setSelectedLeadIds(new Set());
@@ -1290,8 +1275,10 @@ export default function LeadsPage() {
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ id, payload }: { id: number; payload: Partial<LeadPayload> }) => leadsApi.update(id, payload),
+    mutationFn: ({ id, payload }: { id: number; payload: Partial<LeadPayload> }) =>
+      leadsApi.update(id, payload, { view: workView, operationId: crypto.randomUUID() }),
     onSuccess: (updated) => {
+      qc.invalidateQueries({ queryKey: ['lead-work'] });
       qc.invalidateQueries({ queryKey: ['leads'] });
       qc.invalidateQueries({ queryKey: ['lead-market-counts'] });
       qc.invalidateQueries({ queryKey: ['lead-department-counts'] });
@@ -1320,8 +1307,9 @@ export default function LeadsPage() {
         ...(lost_reason !== undefined ? { lost_reason } : {}),
         ...(schedule_at ? { schedule_at } : {}),
         ...(remark ? { remark } : {}),
-      }),
+      }, { view: workView, operationId: crypto.randomUUID() }),
     onSuccess: (updated) => {
+      qc.invalidateQueries({ queryKey: ['lead-work'] });
       qc.invalidateQueries({ queryKey: ['leads'] });
       qc.invalidateQueries({ queryKey: ['lead-department-counts'] });
       qc.invalidateQueries({ queryKey: ['lead-timeline', updated.id] });
@@ -1352,16 +1340,16 @@ export default function LeadsPage() {
     mutationFn: (id: number) => leadsApi.delete(id),
     onMutate: async (id) => {
       await qc.cancelQueries({ queryKey: ['leads'] });
-      const prev = qc.getQueryData<LeadListResponse>(['leads', listFilters]);
+      const prev = qc.getQueryData<LeadListResponse>(leadListKey);
       qc.setQueryData<LeadListResponse>(
-        ['leads', listFilters],
+        leadListKey,
         (old) => old ? { ...old, data: old.data.filter((l) => l.id !== id) } : old
       );
       if (panelLead?.id === id) setPanelLead(null);
       return { prev };
     },
     onError: (_err, _id, ctx) => {
-      if (ctx?.prev) qc.setQueryData(['leads', listFilters], ctx.prev);
+      if (ctx?.prev) qc.setQueryData(leadListKey, ctx.prev);
     },
     onSettled: () => {
       qc.invalidateQueries({ queryKey: ['leads'] });
@@ -1399,8 +1387,9 @@ export default function LeadsPage() {
 
   // Convert to deal
   const convertMutation = useMutation({
-    mutationFn: ({ id, payload }: { id: number; payload: ConvertPayload }) => leadsApi.convertToDeal(id, payload),
+    mutationFn: ({ id, payload }: { id: number; payload: ConvertPayload }) => leadsApi.convertToDeal(id, payload, workView),
     onSuccess: (result) => {
+      qc.invalidateQueries({ queryKey: ['lead-work'] });
       qc.invalidateQueries({ queryKey: ['leads'] });
       qc.invalidateQueries({ queryKey: ['lead-department-counts'] });
       qc.invalidateQueries({ queryKey: ['deals'] });
@@ -1500,7 +1489,7 @@ export default function LeadsPage() {
               </div>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {/* My Leads / All Leads toggle — managers only */}
             {isManager && (
               <div className="flex items-center gap-1 bg-gray-100 rounded-xl p-1">
@@ -1529,6 +1518,17 @@ export default function LeadsPage() {
                 Import Leads
               </button>
             )}
+            <button type="button" disabled={changeWork.isPending || workSession.isLoading} onClick={() => workCommand('resume')}
+              className="rounded-xl border border-indigo-300 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50">
+              Resume Work
+            </button>
+            <button type="button" disabled={changeWork.isPending || workSession.isLoading}
+              onClick={() => workSession.data && workSession.data.state !== 'preferences' ? setWorkModeOpen(true) : workCommand('start')}
+              className="rounded-xl border px-4 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">
+              {workSession.data && workSession.data.state !== 'preferences' ? 'Work Mode' : 'Start Work'}
+            </button>
+            <button type="button" onClick={() => setWorkReportOpen(true)}
+              className="rounded-xl border px-4 py-2.5 text-sm font-semibold text-gray-700 hover:bg-gray-50">Lead Activity Report</button>
             {/* Add Lead — managers and employees */}
             {canCreateLead && (
               <button
@@ -1594,6 +1594,21 @@ export default function LeadsPage() {
           </div>
         </div>
 
+        {!marketTypeFilter && !!summary?.unclassified && (
+          <p className="text-xs text-gray-500">{summary.unclassified.toLocaleString()} {summary.unclassified === 1 ? 'lead' : 'leads'} without a market classification</p>
+        )}
+        <LeadWorkSummary summary={workSummary.data} selected={workActivity} error={workSummary.isError}
+          onSelect={(value) => updateParams({ work_activity: value || null, page: null })} />
+        {workNotice && <p role="status" className="rounded-lg bg-indigo-50 px-3 py-2 text-sm text-indigo-900">{workNotice}</p>}
+        {!!workSession.data?.new_outside_queue && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pr-16 text-xs text-gray-600 sm:pr-0">
+            <span>{workSession.data.new_outside_queue} new {workSession.data.new_outside_queue === 1 ? 'lead' : 'leads'} outside your saved queue.</span>
+            <button type="button" className="font-semibold text-indigo-700" disabled={changeWork.isPending} onClick={() => workCommand('reset')}>Start a new queue</button>
+          </div>
+        )}
+        {workSession.data && workSession.data.state !== 'preferences' && !workSession.data.new_outside_queue && <button type="button"
+          className="text-sm font-semibold text-indigo-700" onClick={() => workCommand('reset')} disabled={changeWork.isPending}>Start a new queue</button>}
+
         {/* Department filter cards — Owner only; retained for team ownership filtering. */}
         {showDepartmentFilters && !individualLeadScope && (
           <div className="space-y-2">
@@ -1646,6 +1661,30 @@ export default function LeadsPage() {
 
         {/* Filters */}
         <div className="flex gap-3 flex-wrap items-center">
+          <select aria-label="Work Activity" value={workActivity} onChange={(event) => updateParams({ work_activity: event.target.value || null, page: null })}
+            className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-gray-700">
+            <option value="">All Work Activities</option>
+            {workActivityOptions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+          </select>
+          <select aria-label="Sort By" value={workSort} onChange={(event) => {
+            const value = event.target.value;
+            updateParams({ work_sort: value, page: null });
+            changeWork.mutate({ action: 'sort', sort: value || null });
+          }} className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-gray-700">
+            <option value="">Sort by · Default</option>
+            {workSortOptions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+          </select>
+          <label className="text-xs text-gray-600">Activity from
+            <input type="date" value={activityFrom} max={activityTo || undefined} onChange={(event) => updateParams({ activity_from: event.target.value || null, page: null })}
+              className="ml-1 rounded-xl border border-gray-200 bg-white px-2 py-2 text-sm" />
+          </label>
+          <label className="text-xs text-gray-600">Activity to
+            <input type="date" value={activityTo} min={activityFrom || undefined} onChange={(event) => updateParams({ activity_to: event.target.value || null, page: null })}
+              className="ml-1 rounded-xl border border-gray-200 bg-white px-2 py-2 text-sm" />
+          </label>
+          {(workActivity || activityFrom || activityTo) && <button type="button" onClick={() =>
+            updateParams({ work_activity: null, activity_from: null, activity_to: null, page: null })}
+            className="text-xs font-semibold text-indigo-700 hover:underline">Reset work filters</button>}
           <div className="relative">
             <svg className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
@@ -1772,7 +1811,7 @@ export default function LeadsPage() {
                         <input type="checkbox" aria-label="Select all leads on this page" checked={currentPageFullySelected} onChange={toggleCurrentPage} className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500" />
                       </th>
                     )}
-                    {['Name', 'Requirement', 'Company', 'Contact', 'Status', 'Date', 'Actions'].map((h, hi, arr) => (
+                    {['Name', 'Requirement', 'Company', 'Contact', 'Status', 'Last Attended', 'Date', 'Actions'].map((h, hi, arr) => (
                       <th key={h} className={`px-5 py-3.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider ${hi === 0 ? 'rounded-tl-2xl' : ''} ${hi === arr.length - 1 ? 'rounded-tr-2xl' : ''}`}>
                         {h}
                       </th>
@@ -1784,11 +1823,13 @@ export default function LeadsPage() {
                     {leads.map((lead, i) => (
                       <motion.tr
                         key={lead.id}
+                        id={`lead-row-${lead.id}`}
+                        tabIndex={-1}
                         initial={{ opacity: 0, y: 4 }}
                         animate={{ opacity: 1, y: 0 }}
                         exit={{ opacity: 0, x: -20 }}
                         transition={{ delay: i * 0.03, duration: 0.2 }}
-                        className="hover:bg-indigo-50/20 transition-colors"
+                        className={`hover:bg-indigo-50/30 transition-colors ${resumeLeadId === lead.id ? 'bg-indigo-100/70' : workSummary.data?.last_attended?.lead_id === lead.id ? 'bg-indigo-50/60' : ''}`}
                       >
                         {isManager && (
                           <td className="px-5 py-3.5">
@@ -1810,6 +1851,7 @@ export default function LeadsPage() {
                             </div>
                             <div>
                               <p className="text-sm font-semibold text-gray-900 group-hover/name:text-indigo-600 transition-colors">{lead.full_name}</p>
+                              {workSummary.data?.last_attended?.lead_id === lead.id && <span className="text-xs font-semibold text-indigo-700">◆ Last Worked</span>}
                               {lead.job_title && <p className="text-xs text-gray-400">{lead.job_title}</p>}
                             </div>
                           </Link>
@@ -1832,6 +1874,9 @@ export default function LeadsPage() {
 
                         {/* Status */}
                         <td className="px-5 py-3.5"><Badge value={lead.status} /></td>
+                        <td className="whitespace-nowrap px-5 py-3.5 text-sm text-gray-600">
+                          <LastAttendedCell attendance={lead.work_attendance} timezone={workSummary.data?.timezone ?? user?.organization?.timezone ?? 'Asia/Kolkata'} />
+                        </td>
 
                         {/* Date */}
                         <td className="px-5 py-3.5 text-sm text-gray-600 whitespace-nowrap">
@@ -1870,7 +1915,7 @@ export default function LeadsPage() {
                   </AnimatePresence>
                   {leads.length === 0 && hasActiveFilters && (
                     <tr>
-                      <td colSpan={isManager ? 8 : 7} className="px-5 py-10 text-center text-gray-400 text-sm">
+                      <td colSpan={isManager ? 9 : 8} className="px-5 py-10 text-center text-gray-400 text-sm">
                         No leads match your filters.
                         <button onClick={clearAllFilters} className="ml-2 text-indigo-600 hover:underline">Clear filters</button>
                       </td>
@@ -1963,8 +2008,11 @@ export default function LeadsPage() {
         <ReminderModal
           lead={reminderLead}
           currentUserId={user!.id}
+          workView={workView}
           onClose={() => setReminderLead(null)}
           onCreated={() => {
+            qc.invalidateQueries({ queryKey: ['lead-work'] });
+            qc.invalidateQueries({ queryKey: ['leads'] });
             qc.invalidateQueries({ queryKey: ['activities'] });
             qc.invalidateQueries({ queryKey: ['lead-activities', reminderLead.id] });
             setReminderLead(null);
@@ -2017,13 +2065,32 @@ export default function LeadsPage() {
         />
       )}
 
+      {workModeOpen && workSession.data && <LeadWorkMode session={workSession.data} scope={workScope}
+        onClose={() => setWorkModeOpen(false)}
+        onSession={(session) => qc.setQueryData(workSessionKey, session)}
+        onConvert={(lead) => { setWorkModeOpen(false); setConvertLead(lead); }}
+        onExternal={(path) => {
+          const params = new URLSearchParams(searchParams.toString());
+          params.set('work_mode', '1');
+          sessionStorage.setItem('leads-return-url', `/leads?${params}`);
+          router.push(path);
+        }}
+        canPropose={isPaidPlan()} canDraft={!!workBillingPermissions.data?.effective.create_draft} />}
+      {workReportOpen && <LeadWorkReport scope={workScope} onClose={() => setWorkReportOpen(false)}
+        employees={isManager ? (teamMembers ?? []) : undefined}
+        departments={showDepartmentFilters ? departmentCounts : undefined}
+        canExport={['business', 'enterprise'].includes(importSubscription?.plan ?? '') && !importSubscription?.is_expired} />}
+
       {/* WhatsApp template modal */}
       {waLead && (
-        <WhatsAppModal
+        <LeadWhatsAppModal
           lead={waLead}
-          userId={user!.id}
+          workView={workView}
           onClose={() => setWaLead(null)}
           onSent={() => {
+            qc.invalidateQueries({ queryKey: ['lead-work'] });
+            qc.invalidateQueries({ queryKey: ['leads'] });
+            qc.invalidateQueries({ queryKey: ['lead-timeline', waLead.id] });
             qc.invalidateQueries({ queryKey: ['lead-activities', waLead.id] });
             qc.invalidateQueries({ queryKey: ['activities'] });
             setWaLead(null);

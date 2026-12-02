@@ -10,6 +10,9 @@ const leadRoute = read(appRoot, 'src', 'app', '(dashboard)', 'leads', 'page.tsx'
 const importRoute = read(appRoot, 'src', 'app', '(dashboard)', 'leads', 'imports', 'page.tsx');
 const importWizard = read(appRoot, 'src', 'components', 'leads', 'import', 'LeadImportWorkspace.tsx');
 const leadsWorkspace = read(appRoot, 'src', 'components', 'leads', 'LeadsWorkspace.tsx');
+const workMode = read(appRoot, 'src', 'components', 'leads', 'LeadWorkMode.tsx');
+const workReport = read(appRoot, 'src', 'components', 'leads', 'LeadWorkReport.tsx');
+const whatsApp = read(appRoot, 'src', 'components', 'leads', 'LeadWhatsAppModal.tsx');
 const teamPage = read(appRoot, 'src', 'app', '(dashboard)', 'team', 'page.tsx');
 const leadStatuses = read(appRoot, 'src', 'lib', 'leadStatuses.ts');
 const leadBadge = read(appRoot, 'src', 'components', 'ui', 'Badge.tsx');
@@ -29,6 +32,20 @@ assert.match(importWizard, /disabled=\{!confirmed \|\| uploading/);
 assert.match(importWizard, /href=\{'\/leads\?import_id='\+job\.id\}/);
 
 assert.match(leadRoute, /return <LeadsWorkspace \/>/, 'The active /leads route must render LeadsWorkspace.');
+assert.match(leadsWorkspace, /Resume Work/);
+assert.match(leadsWorkspace, /aria-label="Work Activity"/);
+assert.match(leadsWorkspace, /aria-label="Sort By"/);
+assert.match(leadsWorkspace, /Last Attended/);
+assert.match(leadsWorkspace, /row\?\.focus\(\{ preventScroll: true \}\)/);
+assert.match(leadsWorkspace, /<LeadWorkMode session=\{workSession.data\}/);
+assert.match(workMode, /Save &amp; Next/);
+assert.match(workMode, /onSuccess: \(next\).*onSession\(next\)/);
+assert.match(workMode, /addEventListener\('beforeunload', guard\)/);
+assert.match(workMode, /Skip Lead/);
+assert.match(workReport, /Outcome counts reflect recorded status changes during the selected period/);
+assert.match(workReport, /employees && <label/);
+assert.match(whatsApp, /Confirm message sent/);
+assert.match(whatsApp, /confirm\.mutate\(opened\)/);
 
 assert.match(teamPage, /data-feature-team-lifecycle="v2"/);
 assert.match(teamPage, /lifecycleMember &&/);
@@ -83,7 +100,7 @@ assert.match(releaseRoute, /bulk-lead-reassignment/);
 assert.match(releaseRoute, /employee-lead-summary/);
 assert.match(releaseRoute, /anchored-lead-action-menu/);
 
-const buildRoot = path.join(appRoot, '.next');
+const buildRoot = path.resolve(appRoot, process.env.LEAD_UI_BUILD_DIR ?? '.next');
 if (fs.existsSync(path.join(buildRoot, 'BUILD_ID'))) {
   const javascriptFiles = [];
   const visit = (directory) => {
@@ -103,6 +120,11 @@ if (fs.existsSync(path.join(buildRoot, 'BUILD_ID'))) {
   assert.match(artifact, /Bulk Reassign Leads/);
   assert.match(artifact, /lead-management-v2/);
   assert.match(artifact, /Future Lead/);
+  if (process.env.LEAD_UI_BUILD_DIR) {
+    assert.match(artifact, /Resume Work/);
+    assert.match(artifact, /Lead Activity Report/);
+    assert.match(artifact, /Confirm message sent/);
+  }
   console.log('Lead-management compiled-artifact contract: passed');
 }
 

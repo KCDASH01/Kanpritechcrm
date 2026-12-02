@@ -20,6 +20,7 @@ use App\Models\Organization;
 use App\Models\RecurringBusiness;
 use App\Models\User;
 use App\Services\AssistantCollectionService;
+use App\Services\LeadWorkBackfill;
 use App\Services\Billing\BillingAuditService;
 use App\Services\Billing\BillingNumberService;
 use App\Services\Billing\BillingPermissionService;
@@ -144,6 +145,8 @@ class BillingFoundationTest extends TestCase
             $t->text('notes')->nullable();
             $t->timestamps();
         });
+        (require base_path('../admin-dashboard/database/migrations/2026_05_04_162911_create_lead_timeline_table.php'))->up();
+        (require database_path('migrations/2026_12_02_000001_add_lead_work_to_timeline.php'))->up();
         (require database_path('migrations/2026_10_19_000001_create_billing_foundation.php'))->up();
         (require database_path('migrations/2026_10_20_000001_add_phase3_billing_workflow.php'))->up();
         (require database_path('migrations/2026_10_20_000002_enhance_billing_documents_and_receipts.php'))->up();
@@ -233,6 +236,50 @@ class BillingFoundationTest extends TestCase
 
         Sanctum::actingAs($employeeA);
         $this->putJson('/api/billing-invoicing/settings', $this->profilePayload('Forbidden'))->assertForbidden();
+    }
+
+    public function test_lead_work_backfill_does_not_credit_imports_automation_or_ambiguous_whatsapp(): void
+    {
+        [$owner, $employee, $otherOwner] = $this->users();
+        $lead = DB::table('leads')->insertGetId(['organization_id' => $owner->organization_id, 'assigned_to' => $employee->id]);
+        foreach (['notes', 'proposals'] as $name) {
+            Schema::create($name, function (Blueprint $table) use ($name) {
+                $table->id();
+                $table->unsignedBigInteger('organization_id');
+                $table->unsignedBigInteger('created_by');
+                if ($name === 'notes') {
+                    $table->morphs('notable');
+                    $table->text('content');
+                } else {
+                    $table->unsignedBigInteger('lead_id');
+                }
+                $table->timestamps();
+            });
+        }
+        $time = now()->subDays(2);
+        $base = ['organization_id' => $owner->organization_id, 'lead_id' => $lead, 'created_at' => $time, 'updated_at' => $time];
+        foreach ([
+            ['status_changed', $employee->id, ['status' => ['from' => 'new', 'to' => 'contacted']]],
+            ['status_changed', null, ['status' => ['from' => 'new', 'to' => 'meeting']]],
+            ['created', $employee->id, ['lead_import_id' => 41, 'status' => 'contacted']],
+            ['updated', $employee->id, ['type' => 'whatsapp', 'description' => 'Opened WhatsApp']],
+            ['status_changed', $otherOwner->id, ['status' => ['from' => 'new', 'to' => 'lost']]],
+        ] as [$action, $actor, $meta]) {
+            DB::table('lead_timeline')->insert($base + ['action' => $action, 'description' => 'Legacy event', 'user_id' => $actor, 'meta' => json_encode($meta)]);
+        }
+        DB::table('notes')->insert([
+            'organization_id' => $owner->organization_id, 'created_by' => $employee->id,
+            'notable_type' => 'lead', 'notable_id' => $lead, 'content' => 'Discussed the brief', 'created_at' => $time,
+        ]);
+        DB::table('proposals')->insert($base + ['created_by' => $employee->id]);
+        $document = BillingDocument::create([
+            'organization_id' => $owner->organization_id, 'lead_id' => $lead, 'created_by' => $employee->id, 'document_type' => 'proforma',
+        ]);
+        app(BillingAuditService::class)->record($owner->organization_id, $employee, 'document.created', $document);
+        $work = app(LeadWorkBackfill::class);
+        $this->assertSame(['classified' => 1, 'reconstructed' => 3], $work->run($owner->organization_id));
+        $this->assertSame(['classified' => 0, 'reconstructed' => 0], $work->run($owner->organization_id));
+        $this->assertSame([$employee->id], DB::table('lead_timeline')->whereNotNull('work_type')->distinct()->pluck('user_id')->all());
     }
 
     public function test_cross_organization_bank_account_access_is_hidden(): void

@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Note\NoteRequest;
 use App\Http\Resources\NoteResource;
 use App\Models\Note;
+use App\Models\Lead;
+use App\Services\LeadWorkAttendance;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -46,19 +48,31 @@ class NoteController extends Controller
 
     // ── POST /api/notes ───────────────────────────────────────────────────────
 
-    public function store(NoteRequest $request): JsonResponse
+    public function store(NoteRequest $request, LeadWorkAttendance $attendance): JsonResponse
     {
         $validated  = $request->validated();
         $morphClass = self::MORPH_MAP[$validated['notable_type']];
-
-        $note = Note::create([
+        $lead = $attendance->leadFor($request->user(), $morphClass, $validated['notable_id']);
+        $attributes = [
             'organization_id' => $this->orgId($request),
             'created_by'      => $request->user()->id,
             'notable_type'    => $morphClass,
             'notable_id'      => $validated['notable_id'],
             'content'         => $validated['content'],
             'is_pinned'       => $validated['is_pinned'] ?? false,
-        ]);
+        ];
+        $note = $lead ? $attendance->write(
+            $request, $lead, 'note',
+            fn ($event) => Note::query()->where('organization_id', $lead->organization_id)->findOrFail($event->work_reference_id),
+            function (Lead $locked, ?string $key) use ($attendance, $request, $attributes) {
+                $note = Note::create($attributes);
+                if (trim($note->content) !== '') {
+                    $attendance->record($locked, $request->user(), 'conversation_note', 'Conversation note added', 'note', $note->id, $key);
+                }
+
+                return $note;
+            },
+        ) : Note::create($attributes);
 
         return response()->json([
             'data'    => new NoteResource($note->load('createdBy')),
