@@ -168,6 +168,7 @@ class CommercialArchitectureTest extends TestCase
             $t->string('type');
             $t->boolean('is_done')->default(false);
             $t->dateTime('due_at')->nullable();
+            $t->date('due_date')->nullable();
             $t->timestamps();
             $t->softDeletes();
         });

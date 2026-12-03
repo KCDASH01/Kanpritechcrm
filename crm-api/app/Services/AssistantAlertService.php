@@ -72,8 +72,11 @@ class AssistantAlertService
     private function toAlert(Activity $activity, ?Lead $subject, Carbon $now): array
     {
         $due = $activity->due_at?->copy()->setTimezone($now->timezone);
-        $overdue = $due?->lt($now) ?? false;
-        $hoursOverdue = $overdue ? $due->diffInHours($now) : 0;
+        $deadline = $activity->due_date
+            ? Carbon::parse($activity->due_date, $now->timezone)->startOfDay()->addDay()
+            : $due;
+        $overdue = $activity->due_date ? $deadline->lte($now) : ($deadline?->lt($now) ?? false);
+        $hoursOverdue = $overdue ? $deadline->diffInHours($now) : 0;
         $isMeeting = $activity->type === 'meeting';
         $isFollowUp = $activity->type === 'task';
         $critical = $overdue && ($hoursOverdue >= 24 || $activity->priority === 'high');

@@ -1,5 +1,5 @@
 import client from './client';
-import type { ApiResponse, Lead, PaginatedResponse } from '@/types';
+import type { ApiResponse, Lead, NextFollowUp, PaginatedResponse } from '@/types';
 
 export interface LeadDepartmentCount {
   id: number;
@@ -87,13 +87,14 @@ export interface LeadWorkSession {
 export interface LeadWorkSummary {
   counts: Record<string, number>;
   timezone: string;
+  next_follow_up_transition_at?: string | null;
   last_attended: { lead_id: number; lead_name: string; at: string; type: string; description: string; status: string | null } | null;
 }
 
 export interface LeadWorkDetail {
   lead: Lead;
   notes: { id: number; content: string; created_at: string }[];
-  followup: { title: string; at: string } | null;
+  followup: (NextFollowUp & { title: string }) | null;
   last_attended_at: string | null;
   timezone: string;
 }

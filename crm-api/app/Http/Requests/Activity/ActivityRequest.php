@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Activity;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
 
 class ActivityRequest extends FormRequest
 {
@@ -17,8 +18,9 @@ class ActivityRequest extends FormRequest
             'title'        => ['required', 'string', 'max:191'],
             'description'  => ['nullable', 'string'],
             'due_at'       => ['nullable', 'date'],
+            'due_date'     => ['nullable', 'date_format:Y-m-d'],
             'priority'     => ['nullable', 'in:low,medium,high'],
-            'assigned_to'  => ['nullable', 'integer', 'exists:users,id'],
+            'assigned_to'  => ['nullable', 'integer', Rule::exists('users', 'id')->where('organization_id', $this->user()->organization_id)],
         ];
     }
 }

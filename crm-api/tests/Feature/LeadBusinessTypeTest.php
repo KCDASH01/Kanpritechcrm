@@ -149,6 +149,8 @@ class LeadBusinessTypeTest extends TestCase
             $table->timestamps();
         });
         (require database_path('migrations/2026_12_02_000001_add_lead_work_to_timeline.php'))->up();
+        (require dirname(__DIR__, 3).'/admin-dashboard/database/migrations/2025_01_01_000009_create_activities_table.php')->up();
+        (require database_path('migrations/2026_12_03_000001_add_due_date_to_activities.php'))->up();
         Schema::create('proposals', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('lead_id');

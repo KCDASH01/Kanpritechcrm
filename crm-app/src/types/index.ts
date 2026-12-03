@@ -133,6 +133,7 @@ export interface Client {
 }
 
 export interface Lead {
+  next_follow_up?: NextFollowUp | null;
   work_attendance?: {
     state: 'attended' | 'never_attended' | 'unknown';
     at: string | null;
@@ -254,12 +255,22 @@ export interface DealPayment {
 export type ActivityType = 'call' | 'email' | 'meeting' | 'task' | 'note' | 'deadline' | 'whatsapp';
 export type Priority = 'low' | 'medium' | 'high';
 
+export interface NextFollowUp {
+  id: number;
+  at: string;
+  date: string | null;
+  has_time: boolean;
+  status: 'overdue' | 'due_today' | 'due_tomorrow' | 'upcoming';
+  timezone: string;
+}
+
 export interface Activity {
   id: number;
   type: ActivityType;
   title: string;
   description?: string;
   due_at?: string;
+  due_date?: string | null;
   completed_at?: string;
   is_done: boolean;
   priority: Priority;

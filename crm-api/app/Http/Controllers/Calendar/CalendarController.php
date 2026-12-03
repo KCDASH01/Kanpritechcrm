@@ -8,6 +8,7 @@ use App\Models\Activity;
 use App\Models\DealPayment;
 use App\Models\Lead;
 use App\Models\User;
+use App\Services\LeadFollowUp;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -28,10 +29,6 @@ class CalendarController extends Controller
         $user      = $request->user();
         $isManager = $user->isAdmin() || $user->isOwner();
 
-        // Use app timezone day bounds (Asia/Kolkata) so range matches local calendar dates.
-        $from = $request->input('date_from') . ' 00:00:00';
-        $to   = $request->input('date_to') . ' 23:59:59';
-
         $subjectTypes = self::LEAD_SUBJECT_TYPES;
 
         $query = Activity::query()
@@ -39,7 +36,6 @@ class CalendarController extends Controller
             ->where('activities.organization_id', $orgId)
             ->whereNull('activities.deleted_at')
             ->whereNotNull('activities.due_at')
-            ->whereBetween('activities.due_at', [$from, $to])
             ->where(function ($q) use ($subjectTypes) {
                 foreach ($subjectTypes as $type) {
                     $q->orWhere('activities.subject_type', $type);
@@ -58,6 +54,8 @@ class CalendarController extends Controller
                         ->where('activities.type', 'meeting');
                 });
             });
+
+        app(LeadFollowUp::class)->betweenDays($query->getQuery(), $user, $request->input('date_from'), $request->input('date_to'));
 
         if (! $isManager) {
             $query->where('leads.assigned_to', $user->id);

@@ -9,6 +9,7 @@ use App\Models\Activity;
 use App\Models\Deal;
 use App\Models\DealPayment;
 use App\Models\Lead;
+use App\Services\LeadFollowUp;
 use App\Support\ReportExporter;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -161,7 +162,7 @@ class ReportsController extends Controller
         ]);
     }
 
-    public function exportLeadReport(Request $request): StreamedResponse
+    public function exportLeadReport(Request $request, LeadFollowUp $followUp): StreamedResponse
     {
         $request->validate([
             'format'      => ['nullable', 'in:csv,xlsx'],
@@ -177,36 +178,50 @@ class ReportsController extends Controller
         ]);
 
         $orgId  = $request->user()->organization_id;
+        $viewer = $request->user();
         $format = $request->input('format', 'csv');
         $rows   = $this->leadReportQuery($orgId, $request, $this->resolveReportAssignedTo($request))
+            ->selectSub($followUp->next($followUp->pending($viewer)->whereColumn('activities.subject_id', 'leads.id'))
+                ->select('activities.id'), 'next_follow_up_id')
             ->orderByDesc('created_at')
             ->get();
+        $next = $followUp->selected($viewer, $rows->pluck('next_follow_up_id'));
 
         $headers = [
             'Lead Name', 'Company', 'City', 'Contact Person', 'Phone', 'Email',
             'Assigned Member', 'Lead Source', 'Lead Status',
             'Client Type', 'Business Type', 'Market Type', 'Service / Product',
             'Created Date', 'Last Updated', 'Follow-up Date',
+            'Next Follow-up Date', 'Next Follow-up Time', 'Next Follow-up Status',
         ];
 
-        $data = $rows->map(fn (Lead $lead) => [
-            $lead->full_name,
-            $lead->company,
-            $lead->city,
-            $lead->full_name,
-            $lead->phone,
-            $lead->email,
-            $lead->assignedTo?->name,
-            $lead->source,
-            $lead->status,
-            $lead->client_type,
-            $lead->business_type,
-            $lead->market_type,
-            $lead->types,
-            $lead->created_at?->format('Y-m-d H:i'),
-            $lead->updated_at?->format('Y-m-d H:i'),
-            $lead->follow_up_date ? Carbon::parse($lead->follow_up_date)->format('Y-m-d H:i') : '',
-        ]);
+        $data = $rows->map(function (Lead $lead) use ($next, $followUp, $viewer) {
+            $activity = $next->get($lead->next_follow_up_id);
+            $scheduled = $activity && $activity->subject_id === $lead->id ? $activity : null;
+            $due = $scheduled ? $followUp->scheduledAt($scheduled)->setTimezone($followUp->timezone($viewer)) : null;
+
+            return [
+                $lead->full_name,
+                $lead->company,
+                $lead->city,
+                $lead->full_name,
+                $lead->phone,
+                $lead->email,
+                $lead->assignedTo?->name,
+                $lead->source,
+                $lead->status,
+                $lead->client_type,
+                $lead->business_type,
+                $lead->market_type,
+                $lead->types,
+                $lead->created_at?->format('Y-m-d H:i'),
+                $lead->updated_at?->format('Y-m-d H:i'),
+                $lead->follow_up_date ? Carbon::parse($lead->follow_up_date)->format('Y-m-d H:i') : '',
+                $scheduled ? ($scheduled->due_date ?? $due->toDateString()) : '',
+                $scheduled && $scheduled->due_date === null ? $due->format('H:i') : '',
+                $scheduled ? $followUp->status($scheduled, $viewer) : '',
+            ];
+        });
 
         $filename = 'lead-report-' . now()->format('Y-m-d') . ($format === 'xlsx' ? '.xls' : '.csv');
 
@@ -319,6 +334,7 @@ class ReportsController extends Controller
     {
         $followUpSub = Activity::query()
             ->select('due_at')
+            ->where('activities.organization_id', $orgId)
             ->whereColumn('activities.subject_id', 'leads.id')
             ->where(function ($q) {
                 foreach (self::LEAD_SUBJECT_TYPES as $type) {

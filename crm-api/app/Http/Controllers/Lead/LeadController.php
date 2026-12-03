@@ -15,6 +15,7 @@ use App\Models\Department;
 use App\Models\Lead;
 use App\Models\LeadTimeline;
 use App\Services\LeadWorkAttendance;
+use App\Services\LeadFollowUp;
 use App\Services\LeadWorkQuery;
 use App\Models\Notification;
 use App\Models\Pipeline;
@@ -147,7 +148,7 @@ class LeadController extends Controller
 
     // ── GET /api/leads ────────────────────────────────────────────────────────
 
-    public function index(Request $request, LeadWorkQuery $work): JsonResponse
+    public function index(Request $request, LeadWorkQuery $work, LeadFollowUp $followUp): JsonResponse
     {
         $query = $this->filteredLeadQuery($request, $request->all());
         $summary = $this->leadSummary($request, clone $query);
@@ -164,6 +165,11 @@ class LeadController extends Controller
         }
 
         $leads = $query->paginate(min(100, max(1, $request->integer('per_page', 20))));
+        $followUps = $followUp->forLeads($viewer, $leads->pluck('id'));
+        foreach ($leads as $lead) {
+            $activity = $followUps->get($lead->id);
+            $lead->setAttribute('next_follow_up', $activity ? $followUp->payload($activity, $viewer) : null);
+        }
         if ($includeWork) {
             $events = $work->events($viewer, $work->actor($viewer, $filters))
                 ->whereIn('id', $leads->pluck('last_work_event_id')->filter())->with('user:id,name')->get()->keyBy('id');
@@ -773,8 +779,10 @@ class LeadController extends Controller
         $title        = $isMeeting
             ? "Meeting with {$lead->full_name}"
             : "Follow up with {$lead->full_name}";
-        $dueAt = \Carbon\Carbon::parse($scheduleAt, $user->organization?->timezone ?: config('app.timezone'))
-            ->setTimezone(config('app.timezone'));
+        $schedule = app(LeadFollowUp::class)->schedule(['due_at' => $scheduleAt], $user);
+        if ($isMeeting) {
+            $schedule['due_date'] = null;
+        }
 
         $subjectTypes = ['lead', Lead::class];
 
@@ -803,7 +811,7 @@ class LeadController extends Controller
 
         if ($activity) {
             $updates = [
-                'due_at'        => $dueAt,
+                ...$schedule,
                 'is_done'       => false,
                 'completed_at'  => null,
                 'assigned_to'   => $lead->assigned_to ?? $user->id,
@@ -852,7 +860,7 @@ class LeadController extends Controller
             'type'            => $activityType,
             'title'           => $title,
             'description'     => $remark,
-            'due_at'          => $dueAt,
+            ...$schedule,
             'priority'        => 'medium',
             'is_done'         => false,
         ]);

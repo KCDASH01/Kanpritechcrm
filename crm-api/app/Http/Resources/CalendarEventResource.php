@@ -22,7 +22,7 @@ class CalendarEventResource extends JsonResource
         $status = 'pending';
         if ($activity->is_done) {
             $status = 'done';
-        } elseif ($activity->due_at && $activity->due_at->lt(now())) {
+        } elseif ($activity->due_at && app(\App\Services\LeadFollowUp::class)->status($activity, $request->user()) === 'overdue') {
             $status = 'overdue';
         }
 
@@ -31,7 +31,8 @@ class CalendarEventResource extends JsonResource
             'type'         => $activity->type,
             'title'        => $activity->title,
             'description'  => $activity->description,
-            'due_at'       => $activity->due_at?->toIso8601String(),
+            'due_at'       => app(\App\Services\LeadFollowUp::class)->scheduledAt($activity)?->toIso8601String(),
+            'due_date'     => $activity->due_date,
             'completed_at' => $activity->completed_at?->toIso8601String(),
             'is_done'      => $activity->is_done,
             'priority'     => $activity->priority,

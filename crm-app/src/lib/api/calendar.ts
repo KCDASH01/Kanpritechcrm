@@ -9,6 +9,7 @@ export interface CalendarEvent {
   title: string;
   description?: string;
   due_at?: string;
+  due_date?: string | null;
   completed_at?: string;
   is_done: boolean;
   priority: Priority;

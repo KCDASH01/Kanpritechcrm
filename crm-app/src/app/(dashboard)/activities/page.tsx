@@ -5,6 +5,8 @@ import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tansta
 import { motion, AnimatePresence } from 'framer-motion';
 import { activitiesApi, type ActivityPayload } from '@/lib/api/activities';
 import { Modal } from '@/components/ui/Modal';
+import { ActivityForm } from '@/components/leads/ActivityForm';
+import { dateInZone } from '@/lib/followUpDates';
 import { Badge } from '@/components/ui/Badge';
 import { SkeletonActivityCard } from '@/components/ui/Skeleton';
 import { useAuthStore } from '@/store/authStore';
@@ -29,122 +31,6 @@ const TYPE_BG: Record<string, string> = {
   deadline:  'bg-red-100 text-red-700',
   whatsapp:  'bg-green-100 text-green-700',
 };
-
-function ActivityForm({ activity, onClose, onSave, saving }: {
-  activity?: Activity | null;
-  onClose: () => void;
-  onSave: (d: ActivityPayload) => void;
-  saving?: boolean;
-}) {
-  const [form, setForm] = useState<ActivityPayload>({
-    subject_type: (activity?.subject_type as 'lead' | 'deal') ?? 'lead',
-    subject_id:   activity?.subject_id ?? 0,
-    type:         activity?.type ?? 'task',
-    title:        activity?.title ?? '',
-    description:  activity?.description ?? '',
-    due_at:       activity?.due_at ? activity.due_at.substring(0, 16) : '',
-    priority:     activity?.priority ?? 'medium',
-  });
-
-  const set = (k: keyof ActivityPayload, v: unknown) => setForm((f) => ({ ...f, [k]: v }));
-
-  const inputCls = 'w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-shadow';
-
-  return (
-    <div className="space-y-4">
-      <div>
-        <label className="block text-xs font-semibold text-gray-600 mb-1.5">Title *</label>
-        <input
-          value={form.title}
-          onChange={(e) => set('title', e.target.value)}
-          placeholder="e.g. Follow-up call with client"
-          className={inputCls}
-        />
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div>
-          <label className="block text-xs font-semibold text-gray-600 mb-1.5">Type</label>
-          <select value={form.type} onChange={(e) => set('type', e.target.value)} className={inputCls}>
-            {['call', 'email', 'meeting', 'task', 'note', 'deadline'].map((t) => (
-              <option key={t} value={t}>{t.charAt(0).toUpperCase() + t.slice(1)}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="block text-xs font-semibold text-gray-600 mb-1.5">Priority</label>
-          <select value={form.priority} onChange={(e) => set('priority', e.target.value)} className={inputCls}>
-            {['low', 'medium', 'high'].map((p) => (
-              <option key={p} value={p}>{p.charAt(0).toUpperCase() + p.slice(1)}</option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <div>
-        <label className="block text-xs font-semibold text-gray-600 mb-1.5">Due Date & Time</label>
-        <input
-          type="datetime-local"
-          value={form.due_at ?? ''}
-          onChange={(e) => set('due_at', e.target.value)}
-          className={inputCls}
-        />
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div>
-          <label className="block text-xs font-semibold text-gray-600 mb-1.5">Subject Type</label>
-          <select value={form.subject_type} onChange={(e) => set('subject_type', e.target.value)} className={inputCls}>
-            <option value="lead">Lead</option>
-            <option value="deal">Deal</option>
-          </select>
-        </div>
-        <div>
-          <label className="block text-xs font-semibold text-gray-600 mb-1.5">Subject ID</label>
-          <input
-            type="number"
-            min={1}
-            value={form.subject_id || ''}
-            onChange={(e) => set('subject_id', Number(e.target.value))}
-            placeholder="ID"
-            className={inputCls}
-          />
-        </div>
-      </div>
-
-      <div>
-        <label className="block text-xs font-semibold text-gray-600 mb-1.5">Description</label>
-        <textarea
-          rows={3}
-          value={form.description ?? ''}
-          onChange={(e) => set('description', e.target.value)}
-          placeholder="Optional notes…"
-          className={`${inputCls} resize-none`}
-        />
-      </div>
-
-      <div className="flex gap-3 pt-2">
-        <button
-          onClick={() => onSave(form)}
-          disabled={saving || !form.title.trim()}
-          className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold
-                     py-2.5 rounded-xl text-sm flex items-center justify-center gap-2 transition-colors"
-        >
-          {saving && (
-            <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-            </svg>
-          )}
-          {activity ? 'Save Changes' : 'Create Activity'}
-        </button>
-        <button onClick={onClose} className="px-5 text-sm text-gray-500 hover:text-gray-700 border border-gray-200 rounded-xl transition-colors">
-          Cancel
-        </button>
-      </div>
-    </div>
-  );
-}
 
 function EmptyActivities({ onAdd }: { onAdd: () => void }) {
   return (
@@ -351,7 +237,10 @@ export default function ActivitiesPage() {
         ) : (
           <AnimatePresence initial={false}>
             {activities.map((act, i) => {
-              const overdue = act.due_at && !act.is_done && new Date(act.due_at) < new Date();
+              const now = new Date();
+              const overdue = !act.is_done && (act.due_date
+                ? act.due_date < dateInZone(now, user?.organization?.timezone ?? 'Asia/Kolkata')
+                : act.due_at && new Date(act.due_at) < now);
               const typeBg  = TYPE_BG[act.type] ?? 'bg-gray-100 text-gray-600';
               const typeIcon = TYPE_ICONS[act.type];
               return (
@@ -417,7 +306,9 @@ export default function ActivitiesPage() {
                     {act.due_at && (
                       <p className={`text-xs font-medium ${overdue ? 'text-red-500' : 'text-gray-400'}`}>
                         {overdue && '⚠ '}
-                        {new Date(act.due_at).toLocaleString('en-IN', {
+                        {act.due_date ? new Date(act.due_date + 'T00:00:00Z').toLocaleDateString('en-IN', {
+                          day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+                        }) : new Date(act.due_at).toLocaleString('en-IN', {
                           day: 'numeric', month: 'short', year: 'numeric',
                           hour: '2-digit', minute: '2-digit',
                         })}
@@ -497,6 +388,7 @@ export default function ActivitiesPage() {
         {modal !== undefined && (
           <ActivityForm
             activity={modal}
+            timezone={user?.organization?.timezone || 'Asia/Kolkata'}
             onClose={() => setModal(undefined)}
             onSave={handleSave}
             saving={isSaving}

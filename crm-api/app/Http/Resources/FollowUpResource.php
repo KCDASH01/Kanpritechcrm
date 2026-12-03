@@ -22,7 +22,7 @@ class FollowUpResource extends JsonResource
         $status = 'pending';
         if ($activity?->is_done) {
             $status = 'done';
-        } elseif ($activity?->due_at && $activity->due_at->lt(now())) {
+        } elseif ($activity?->due_at && app(\App\Services\LeadFollowUp::class)->status($activity, $request->user()) === 'overdue') {
             $status = 'overdue';
         }
 
@@ -35,7 +35,8 @@ class FollowUpResource extends JsonResource
             'email'        => $lead->email,
             'phone'        => $lead->phone,
             'title'        => $activity?->title ?? 'Follow-up',
-            'due_at'       => $activity?->due_at?->toIso8601String(),
+            'due_at'       => $activity ? app(\App\Services\LeadFollowUp::class)->scheduledAt($activity)?->toIso8601String() : null,
+            'due_date'     => $activity?->due_date,
             'completed_at' => $activity?->completed_at?->toIso8601String(),
             'is_done'      => (bool) ($activity?->is_done ?? false),
             'status'       => $status,

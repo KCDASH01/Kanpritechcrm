@@ -23,11 +23,12 @@ const STATUS_BADGE: Record<FollowUpStatus, string> = {
   done:    'bg-emerald-100 text-emerald-700',
 };
 
-function formatDue(iso?: string) {
+function formatDue(timezone: string, iso?: string, dateOnly?: string | null) {
+  if (dateOnly) return new Date(dateOnly + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
   if (!iso) return '—';
   return new Date(iso).toLocaleString('en-IN', {
     day: 'numeric', month: 'short', year: 'numeric',
-    hour: '2-digit', minute: '2-digit',
+    hour: '2-digit', minute: '2-digit', timeZone: timezone,
   });
 }
 
@@ -64,7 +65,7 @@ export default function FollowUpsPage() {
   const router       = useRouter();
   const searchParams = useSearchParams();
   const qc           = useQueryClient();
-  const { isOwner, isAdmin } = useAuthStore();
+  const { user, isOwner, isAdmin } = useAuthStore();
   const isManager    = isOwner() || isAdmin();
 
   const search           = searchParams.get('search') ?? '';
@@ -297,7 +298,7 @@ export default function FollowUpsPage() {
                       <td className="px-5 py-3.5">
                         <p className={`text-sm font-medium ${item.status === 'overdue' ? 'text-red-600' : 'text-gray-700'}`}>
                           {item.status === 'overdue' && '⚠ '}
-                          {formatDue(item.due_at)}
+                          {formatDue(user?.organization?.timezone || 'Asia/Kolkata', item.due_at, item.due_date)}
                         </p>
                       </td>
                       <td className="px-5 py-3.5">

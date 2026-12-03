@@ -11,7 +11,8 @@ const cards = [
 ] as const;
 
 export const workActivityOptions = [
-  ...cards, ['attended_yesterday', 'Attended Yesterday'], ['attended_7', 'Attended in Last 7 Days'],
+  ...cards, ['followup_upcoming', 'Upcoming Follow-ups'], ['followup_none', 'No Scheduled Follow-up'],
+  ['attended_yesterday', 'Attended Yesterday'], ['attended_7', 'Attended in Last 7 Days'],
   ['attended_30', 'Attended in Last 30 Days'], ['inactive_3', 'Inactive for 3 Days'],
   ['inactive_7', 'Inactive for 7 Days'], ['inactive_15', 'Inactive for 15 Days'], ['inactive_30', 'Inactive for 30 Days'],
 ] as const;
@@ -21,6 +22,8 @@ export const workSortOptions = [
   ['oldest_unattended', 'Oldest Unattended First'], ['newest_unattended', 'Newest Unattended First'],
   ['least_recently_attended', 'Least Recently Attended First'], ['most_recently_attended', 'Most Recently Attended First'],
   ['followup_priority', 'Follow-up Priority'],
+  ['followup_earliest', 'Next Follow-up (Earliest)'], ['followup_latest', 'Next Follow-up (Latest)'],
+  ['followup_overdue_first', 'Overdue Follow-ups First'],
 ] as const;
 
 function exact(at: string, zone: string) {

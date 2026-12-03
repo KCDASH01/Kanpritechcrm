@@ -5,18 +5,20 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Modal } from '@/components/ui/Modal';
 import { Badge } from '@/components/ui/Badge';
 import { LeadWhatsAppModal } from './LeadWhatsAppModal';
+import { NextFollowUpCell } from './NextFollowUp';
 import { leadWorkApi, leadsApi, type LeadWorkDetail, type LeadWorkSession } from '@/lib/api/leads';
 import { LEAD_STATUSES, LEAD_STATUS_LABELS } from '@/lib/leadStatuses';
-import type { Lead } from '@/types';
+import type { Lead, NextFollowUp } from '@/types';
 
 function errorMessage(error: unknown) {
   const result = (error as { response?: { data?: { errors?: Record<string, string[]>; message?: string } } }).response?.data;
   return Object.values(result?.errors ?? {})[0]?.[0] ?? result?.message ?? 'Unable to save your work. Try again.';
 }
 
-export function LeadWorkMode({ session, scope, onClose, onSession, onConvert, onExternal, canPropose, canDraft }: {
+export function LeadWorkMode({ session, scope, onClose, onSession, onConvert, onExternal, canPropose, canDraft, followUpNow, onOpenFollowUp }: {
   session: LeadWorkSession; scope: unknown[]; onClose: () => void; onSession: (session: LeadWorkSession) => void;
   onConvert: (lead: Lead) => void; onExternal: (path: string) => void; canPropose: boolean; canDraft: boolean;
+  followUpNow: Date; onOpenFollowUp: (followUp: NextFollowUp) => void;
 }) {
   const leadId = session.lead_id;
   const closeGuard = useRef<() => boolean>(() => true);
@@ -36,17 +38,19 @@ export function LeadWorkMode({ session, scope, onClose, onSession, onConvert, on
     </div> : detail.isError ? <p role="alert" className="text-sm text-red-700">This lead could not be loaded. Close Work Mode and resume to refresh your queue.</p>
       : !detail.data ? <p role="status" className="text-sm text-gray-600">Loading lead…</p>
       : <WorkForm key={leadId} detail={detail.data} session={session} scope={scope} onClose={onClose}
-          closeGuard={closeGuard}
+          closeGuard={closeGuard} followUpNow={followUpNow} onOpenFollowUp={onOpenFollowUp}
           onSession={onSession} onConvert={onConvert} onExternal={onExternal} canPropose={canPropose} canDraft={canDraft} />}
   </Modal>;
 }
 
-function WorkForm({ detail, session, scope, onClose, closeGuard, onSession, onConvert, onExternal, canPropose, canDraft }: {
+function WorkForm({ detail, session, scope, onClose, closeGuard, onSession, onConvert, onExternal, canPropose, canDraft, followUpNow, onOpenFollowUp }: {
   detail: LeadWorkDetail; session: LeadWorkSession; scope: unknown[]; onClose: () => void; onSession: (session: LeadWorkSession) => void;
   closeGuard: React.MutableRefObject<() => boolean>;
   onConvert: (lead: Lead) => void; onExternal: (path: string) => void; canPropose: boolean; canDraft: boolean;
+  followUpNow: Date; onOpenFollowUp: (followUp: NextFollowUp) => void;
 }) {
   const { lead } = detail;
+  const followUp = detail.followup;
   const qc = useQueryClient();
   const [status, setStatus] = useState<string>(lead.status ?? 'new');
   const [note, setNote] = useState('');
@@ -120,12 +124,13 @@ function WorkForm({ detail, session, scope, onClose, closeGuard, onSession, onCo
   return <div className="space-y-4">
     <div className="flex flex-wrap items-center gap-3"><h3 className="text-lg font-bold text-gray-950">{lead.full_name}</h3><Badge value={lead.status} /></div>
     <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-sm sm:grid-cols-3">
-      {[
+      {([
         ['Company', lead.company], ['Phone', lead.phone], ['Email', lead.email], ['Requirement', lead.types],
         ['Market', lead.market_type], ['Client type', lead.client_type], ['Business type', lead.business_type], ['Source', lead.source],
         ['Last attended', detail.last_attended_at && date(detail.last_attended_at)],
-        ['Upcoming follow-up', detail.followup && date(detail.followup.at)],
-      ].map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-xs text-gray-500">{label}</dt><dd className="break-words text-gray-900">{value || '—'}</dd></div>)}
+        ['Next follow-up', <NextFollowUpCell key="next-follow-up" followUp={followUp} now={followUpNow}
+          onOpen={followUp ? () => onOpenFollowUp(followUp) : undefined} />],
+      ] as const).map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-xs text-gray-500">{label}</dt><dd className="break-words text-gray-900">{value || '—'}</dd></div>)}
     </dl>
     <div className="flex flex-wrap gap-2">
       {lead.phone && <a href={`tel:${lead.phone}`} className={actionClass}>Call</a>}

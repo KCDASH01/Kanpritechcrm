@@ -55,6 +55,7 @@ class LeadResource extends JsonResource
             'pipeline'         => new PipelineResource($this->whenLoaded('pipeline')),
             'proposals_count'  => (int) ($this->proposals_count ?? 0),
             'work_attendance'  => $this->when(isset($this->work_attendance), $this->work_attendance),
+            'next_follow_up'   => $this->when(array_key_exists('next_follow_up', $this->getAttributes()), $this->next_follow_up),
             'lost_reason'      => $this->lost_reason,
             'lead_date'        => $this->lead_date?->toDateString(),
             'created_at'       => $this->created_at?->toIso8601String(),

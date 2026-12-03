@@ -169,6 +169,7 @@ class LeadOwnershipLifecycleTest extends TestCase
             $table->string('title')->nullable();
             $table->text('description')->nullable();
             $table->dateTime('due_at')->nullable();
+            $table->date('due_date')->nullable();
             $table->dateTime('completed_at')->nullable();
             $table->boolean('is_done')->default(false);
             $table->string('priority')->nullable();
@@ -275,6 +276,129 @@ class LeadOwnershipLifecycleTest extends TestCase
         $event = DB::table('lead_timeline')->where('work_type', 'followup_completed')->sole();
         $this->assertSame($this->employee->id, $event->user_id);
         $this->assertSame($reminder->id, $event->work_reference_id);
+    }
+
+    public function test_next_follow_up_preserves_date_only_precision_and_advances_to_the_next_pending_record(): void
+    {
+        $this->organization->update(['timezone' => 'Asia/Tokyo']);
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-03T15:30:00Z'));
+        $lead = $this->lead($this->employee, 'DOMESTIC', 'followup');
+        $none = $this->lead($this->employee, 'DOMESTIC');
+        $activity = ['subject_type' => 'lead', 'subject_id' => $lead->id, 'type' => 'task', 'title' => 'Follow up'];
+        $allDay = $this->postJson('/api/activities', $activity + ['due_date' => '2026-12-04'])->assertCreated()->json('data.id');
+        $midnight = $this->postJson('/api/activities', $activity + ['due_at' => '2026-12-04T00:00:00+09:00'])->assertCreated()->json('data.id');
+        $later = $this->postJson('/api/activities', $activity + ['due_at' => '2026-12-05T11:00:00+09:00'])->assertCreated()->json('data.id');
+
+        Sanctum::actingAs($this->employee);
+        $timeline = DB::table('lead_timeline')->whereNotNull('work_type')->count();
+        $this->getJson('/api/leads?work_sort=followup_latest&per_page=1')->assertOk()
+            ->assertJsonPath('meta.total', 2)->assertJsonPath('data.0.id', $lead->id)
+            ->assertJsonPath('data.0.next_follow_up.id', $allDay)
+            ->assertJsonPath('data.0.next_follow_up.date', '2026-12-04')
+            ->assertJsonPath('data.0.next_follow_up.has_time', false)
+            ->assertJsonPath('data.0.next_follow_up.status', 'due_today');
+        $this->getJson('/api/leads?work_sort=followup_latest&per_page=1&page=2')->assertOk()
+            ->assertJsonPath('data.0.id', $none->id)->assertJsonPath('data.0.next_follow_up', null);
+        $this->getJson('/api/leads/work/summary')->assertOk()
+            ->assertJsonPath('data.counts.followup_today', 1)->assertJsonPath('data.counts.followup_overdue', 1);
+        $this->getJson('/api/follow-ups?due=today')->assertOk()->assertJsonPath('data.0.activity_id', $allDay);
+        $this->getJson('/api/leads?work_activity=followup_upcoming')->assertOk()->assertJsonPath('meta.total', 1);
+        $this->getJson('/api/leads?work_activity=followup_none')->assertOk()->assertJsonPath('data.0.id', $none->id);
+        $this->getJson('/api/activities/'.$allDay)->assertOk();
+        $this->assertSame($timeline, DB::table('lead_timeline')->whereNotNull('work_type')->count());
+
+        $this->patchJson('/api/activities/'.$allDay.'/done')->assertOk();
+        $this->getJson('/api/leads?work_sort=followup_overdue_first')->assertOk()
+            ->assertJsonPath('data.0.next_follow_up.id', $midnight)->assertJsonPath('data.0.next_follow_up.has_time', true)
+            ->assertJsonPath('data.0.next_follow_up.at', '2026-12-04T00:00:00+09:00')
+            ->assertJsonPath('data.0.next_follow_up.status', 'overdue');
+        $this->deleteJson('/api/activities/'.$midnight)->assertOk();
+        $this->getJson('/api/leads?work_sort=followup_earliest')->assertOk()
+            ->assertJsonPath('data.0.next_follow_up.id', $later)->assertJsonPath('data.0.next_follow_up.status', 'due_tomorrow');
+        $this->putJson('/api/activities/'.$later, ['type' => 'task', 'title' => 'Rescheduled', 'due_at' => '2027-01-03T10:00:00+09:00'])
+            ->assertOk()->assertJsonPath('data.subject_id', $lead->id);
+        $this->getJson('/api/leads?work_sort=followup_earliest')->assertOk()
+            ->assertJsonPath('data.0.next_follow_up.id', $later)->assertJsonPath('data.0.next_follow_up.at', '2027-01-03T10:00:00+09:00');
+        $this->patchJson('/api/activities/'.$later.'/done')->assertOk();
+        $this->getJson('/api/leads?work_activity=followup_none')->assertOk()->assertJsonPath('meta.total', 2);
+        $this->travelBack();
+    }
+
+    public function test_follow_up_activity_details_and_mutations_require_access_to_the_linked_lead(): void
+    {
+        $lead = $this->lead($this->owner, 'DOMESTIC', 'followup');
+        $activity = $this->postJson('/api/activities', [
+            'subject_type' => 'lead', 'subject_id' => $lead->id, 'type' => 'call', 'title' => 'Private appointment',
+            'due_at' => now()->addDay()->toIso8601String(),
+        ])->assertCreated()->json('data.id');
+        $path = '/api/activities/'.$activity;
+        Sanctum::actingAs($this->employee);
+        $this->getJson('/api/activities?subject_type=lead&subject_id='.$lead->id)->assertOk()->assertJsonPath('meta.total', 0);
+        $this->getJson($path)->assertNotFound();
+        $this->putJson($path, ['type' => 'call', 'title' => 'Unauthorized'])->assertNotFound();
+        $this->patchJson($path.'/done')->assertNotFound();
+        $this->deleteJson($path)->assertNotFound();
+        $this->getJson('/api/leads?work_activity=followup_upcoming')->assertOk()->assertJsonPath('meta.total', 0);
+    }
+
+    public function test_employee_keeps_scheduling_and_editing_access_and_views_use_the_organization_day(): void
+    {
+        $this->organization->update(['timezone' => 'Asia/Tokyo']);
+        $lead = $this->lead($this->employee, 'DOMESTIC', 'followup');
+        Sanctum::actingAs($this->employee);
+
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-03T14:59:59Z'));
+        try {
+            $payload = ['subject_type' => 'lead', 'subject_id' => $lead->id, 'type' => 'task', 'title' => 'Timed callback'];
+            $id = $this->postJson('/api/activities', $payload + ['due_at' => '2026-12-04T00:00:00+09:00'])
+                ->assertCreated()->json('data.id');
+            $path = '/api/activities/'.$id;
+            $this->getJson($path)->assertOk()->assertJsonPath('data.title', 'Timed callback');
+            $this->getJson('/api/leads')->assertOk()->assertJsonPath('data.0.next_follow_up.status', 'due_tomorrow');
+            $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-03T15:00:01Z'));
+            $this->getJson('/api/leads')->assertOk()->assertJsonPath('data.0.next_follow_up.status', 'overdue');
+            $this->putJson($path, ['type' => 'task', 'title' => 'All-day callback', 'due_date' => '2026-12-04'])
+                ->assertOk()->assertJsonPath('data.due_date', '2026-12-04');
+            $this->getJson('/api/leads')->assertOk()->assertJsonPath('data.0.next_follow_up.status', 'due_today');
+            $this->getJson('/api/activities?date_from=2026-12-04&date_to=2026-12-04')
+                ->assertOk()->assertJsonPath('data.0.id', $id);
+            $this->getJson('/api/calendar?date_from=2026-12-04&date_to=2026-12-04')
+                ->assertOk()->assertJsonPath('data.0.id', $id);
+            $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-04T15:00:01Z'));
+            $this->getJson('/api/leads')->assertOk()->assertJsonPath('data.0.next_follow_up.status', 'overdue');
+
+            $this->putJson($path, ['type' => 'task', 'title' => 'Updated notes', 'due_at' => '2026-12-06T00:15:00+09:00'])
+                ->assertOk()->assertJsonPath('data.due_date', null);
+            $this->getJson('/api/calendar?date_from=2026-12-06&date_to=2026-12-06')
+                ->assertOk()->assertJsonPath('data.0.id', $id);
+            $this->patchJson($path.'/done')->assertOk()->assertJsonPath('data.is_done', true);
+            $this->assertSame(1, Activity::where('subject_id', $lead->id)->count());
+        } finally {
+            $this->travelBack();
+        }
+    }
+
+    public function test_terminal_leads_retain_visible_pending_records_outside_operational_views(): void
+    {
+        $statuses = ['converted', 'lost', 'not_interested'];
+        foreach ($statuses as $status) {
+            $lead = $this->lead($this->employee, 'DOMESTIC', $status);
+            Activity::create([
+                'organization_id' => $this->organization->id, 'created_by' => $this->employee->id,
+                'subject_type' => Lead::class, 'subject_id' => $lead->id,
+                'type' => 'call', 'title' => 'Persisted callback', 'due_at' => now()->subDay(),
+            ]);
+        }
+        $archived = $this->lead($this->employee, 'DOMESTIC', 'followup');
+        $archived->delete();
+        Sanctum::actingAs($this->employee);
+
+        foreach ($statuses as $status) {
+            $this->getJson('/api/leads?status='.$status)->assertOk()
+                ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.next_follow_up.status', 'overdue');
+        }
+        $this->getJson('/api/leads/work/summary')->assertOk()->assertJsonPath('data.counts.followup_overdue', 0);
+        $this->getJson('/api/follow-ups')->assertOk()->assertJsonPath('meta.total', 0);
     }
 
     public function test_lead_work_whatsapp_requires_confirmation_and_authorized_lead(): void

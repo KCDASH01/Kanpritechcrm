@@ -15,7 +15,7 @@ class Activity extends Model
         'organization_id', 'created_by', 'assigned_to',
         'subject_type', 'subject_id',
         'type', 'title', 'description',
-        'due_at', 'completed_at', 'is_done', 'priority',
+        'due_at', 'due_date', 'completed_at', 'is_done', 'priority',
     ];
 
     protected function casts(): array

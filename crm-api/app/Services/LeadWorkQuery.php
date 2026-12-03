@@ -18,10 +18,11 @@ class LeadWorkQuery
     public const TERMINAL = ['converted', 'lost', 'not_interested'];
     public const CARDS = ['attended_today', 'not_attended_today', 'never_attended', 'followup_today', 'followup_overdue'];
     public const WORK_FILTERS = [
-        ...self::CARDS, 'attended_yesterday', 'attended_7', 'attended_30',
+        ...self::CARDS, 'followup_upcoming', 'followup_none', 'attended_yesterday', 'attended_7', 'attended_30',
         'inactive_3', 'inactive_7', 'inactive_15', 'inactive_30',
     ];
-    public const SORTS = ['newest', 'oldest', 'oldest_unattended', 'newest_unattended', 'least_recently_attended', 'most_recently_attended', 'followup_priority'];
+    public const SORTS = ['newest', 'oldest', 'oldest_unattended', 'newest_unattended', 'least_recently_attended', 'most_recently_attended', 'followup_priority',
+        'followup_earliest', 'followup_latest', 'followup_overdue_first'];
     public const LEGACY_SORTS = ['created_at', 'lead_date', 'first_name', 'last_name', 'email', 'company', 'score', 'status'];
 
     public function filterRules(): array
@@ -92,11 +93,7 @@ class LeadWorkQuery
 
     public function due(User $viewer)
     {
-        return DB::table('activities')->where('activities.organization_id', $viewer->organization_id)
-            ->whereColumn('activities.subject_id', 'leads.id')
-            ->whereIn('activities.subject_type', ['lead', Lead::class])
-            ->whereIn('activities.type', ['task', 'call'])->where('activities.is_done', false)
-            ->whereNotNull('activities.due_at')->whereNull('activities.deleted_at');
+        return app(LeadFollowUp::class)->pending($viewer)->whereColumn('activities.subject_id', 'leads.id');
     }
 
     private function applyWorkFilters(Builder $query, User $viewer, array $filters): Builder
@@ -131,14 +128,11 @@ class LeadWorkQuery
         } elseif ($activity === 'never_attended') {
             $query->whereNotIn('leads.status', self::TERMINAL)->whereNotExists(clone $events)
                 ->where('leads.created_at', '>=', $this->coverage($viewer) ?? '9999-01-01');
-        } elseif (in_array($activity, ['followup_today', 'followup_overdue'], true)) {
-            $due = $this->due($viewer)->selectRaw('1');
-            if ($activity === 'followup_today') {
-                $due->where('due_at', '>=', now())->where('due_at', '<', $this->storage($today->copy()->addDay()));
-            } else {
-                $due->where('due_at', '<', now());
-            }
+        } elseif (in_array($activity, ['followup_today', 'followup_overdue', 'followup_upcoming'], true)) {
+            $due = app(LeadFollowUp::class)->filter($this->due($viewer)->selectRaw('1'), $viewer, substr($activity, 9));
             $query->whereNotIn('leads.status', self::TERMINAL)->whereExists($due);
+        } elseif ($activity === 'followup_none') {
+            $query->whereNotExists($this->due($viewer)->selectRaw('1'));
         } elseif (in_array($activity, ['inactive_3', 'inactive_7', 'inactive_15', 'inactive_30'], true)) {
             $cutoff = $this->storage($today->copy()->subDays((int) substr($activity, 9)));
             $query->whereNotIn('leads.status', self::TERMINAL)->where('leads.created_at', '<', $cutoff)
@@ -161,8 +155,13 @@ class LeadWorkQuery
         $sort = $filters['work_sort'] ?? null;
         if (in_array($sort, ['oldest_unattended', 'newest_unattended', 'least_recently_attended', 'most_recently_attended'], true)) {
             $query->selectSub($this->latest($viewer, $filters)->select('created_at'), 'work_sort_attended');
-        } elseif ($sort === 'followup_priority') {
-            $query->selectSub($this->due($viewer)->selectRaw('MIN(due_at)'), 'work_sort_due');
+        } elseif (in_array($sort, ['followup_priority', 'followup_earliest', 'followup_latest', 'followup_overdue_first'], true)) {
+            $followUp = app(LeadFollowUp::class);
+            $query->selectSub($followUp->next($this->due($viewer))->select('activities.due_at'), 'work_sort_due');
+            if ($sort === 'followup_overdue_first') {
+                $overdue = $followUp->filter($this->due($viewer), $viewer, 'overdue')->selectRaw('1')->limit(1);
+                $query->selectSub($overdue, 'work_sort_overdue');
+            }
         }
 
         return match ($sort) {
@@ -172,7 +171,9 @@ class LeadWorkQuery
             'newest_unattended' => 'CASE WHEN work_sort_attended IS NULL THEN 0 ELSE 1 END, created_at DESC, id DESC',
             'least_recently_attended' => 'CASE WHEN work_sort_attended IS NULL THEN 0 ELSE 1 END, work_sort_attended ASC, id ASC',
             'most_recently_attended' => 'CASE WHEN work_sort_attended IS NULL THEN 1 ELSE 0 END, work_sort_attended DESC, id DESC',
-            'followup_priority' => 'CASE WHEN work_sort_due IS NULL THEN 1 ELSE 0 END, work_sort_due ASC, id ASC',
+            'followup_priority', 'followup_earliest' => 'CASE WHEN work_sort_due IS NULL THEN 1 ELSE 0 END, work_sort_due ASC, id ASC',
+            'followup_latest' => 'CASE WHEN work_sort_due IS NULL THEN 1 ELSE 0 END, work_sort_due DESC, id ASC',
+            'followup_overdue_first' => 'CASE WHEN work_sort_overdue = 1 THEN 0 WHEN work_sort_due IS NULL THEN 2 ELSE 1 END, work_sort_due ASC, id ASC',
             default => $this->legacyOrder($filters),
         };
     }

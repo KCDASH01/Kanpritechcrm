@@ -9,6 +9,7 @@ import { calendarApi, type CalendarEvent } from '@/lib/api/calendar';
 import { useAuthStore } from '@/store/authStore';
 import { AccessDenied } from '@/components/ui/AccessDenied';
 import { CollectionCalendar } from '@/components/calendar/CollectionCalendar';
+import { dateInZone, dateTimeInput } from '@/lib/followUpDates';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -40,11 +41,6 @@ function toLocalDate(date: Date): string {
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
-}
-
-/** Local calendar date from an API ISO datetime. */
-function dueDateKey(iso: string): string {
-  return toLocalDate(new Date(iso));
 }
 
 function getMonthRange(year: number, month: number) {
@@ -111,10 +107,11 @@ export default function CalendarPage() {
     );
   }
   const assignedFilter = canManage ? undefined : user?.id;
+  const timezone = user?.organization?.timezone || 'Asia/Kolkata';
 
   const [activeTab, setActiveTab]   = useState<'collections' | 'activities'>('collections');
   const [view, setView]             = useState<'month' | 'week'>('month');
-  const [currentDate, setCurrentDate] = useState(new Date());
+  const [currentDate, setCurrentDate] = useState(() => new Date(dateInZone(new Date(), timezone) + 'T12:00:00'));
   const [selectedDay, setSelectedDay] = useState<Date | null>(null);
 
   // ── Date range for query ──────────────────────────────────────────────────
@@ -132,18 +129,21 @@ export default function CalendarPage() {
     enabled: activeTab === 'activities',
   });
   const events: CalendarEvent[] = data ?? [];
+  const visibleHours = [...new Set([...HOURS, ...events.flatMap(event => event.due_at && !event.due_date
+    ? [Number(dateTimeInput(event.due_at, timezone).slice(11, 13))]
+    : [])])].sort((a, b) => a - b);
 
   // Group by local calendar date (not UTC slice of ISO string)
   const byDate = useMemo(() => {
     const map: Record<string, CalendarEvent[]> = {};
     events.forEach((event) => {
       if (!event.due_at) return;
-      const key = dueDateKey(event.due_at);
+      const key = event.due_date ?? dateInZone(new Date(event.due_at), timezone);
       if (!map[key]) map[key] = [];
       map[key].push(event);
     });
     return map;
-  }, [events]);
+  }, [events, timezone]);
 
   // ── Mark done ─────────────────────────────────────────────────────────────
   const doneMutation = useMutation({
@@ -171,7 +171,7 @@ export default function CalendarPage() {
     buildMonthGrid(currentDate.getFullYear(), currentDate.getMonth()),
   [currentDate]);
 
-  const today = toLocalDate(new Date());
+  const today = dateInZone(new Date(), timezone);
   const selectedKey = selectedDay ? toLocalDate(selectedDay) : null;
   const selectedActivities = selectedKey ? (byDate[selectedKey] ?? []) : [];
 
@@ -220,7 +220,7 @@ export default function CalendarPage() {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7"/>
               </svg>
             </button>
-            <button onClick={() => setCurrentDate(new Date())}
+            <button onClick={() => setCurrentDate(new Date(today + 'T12:00:00'))}
               className="text-xs px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-600 font-semibold hover:bg-indigo-100 transition-colors">
               Today
             </button>
@@ -331,16 +331,16 @@ export default function CalendarPage() {
                 })}
               </div>
               {/* Time rows */}
-              {HOURS.map((hour) => (
+              {(events.some(event => event.due_date) ? ['all-day' as const, ...visibleHours] : visibleHours).map((hour) => (
                 <div key={hour} className="grid grid-cols-8 border-b border-gray-50 min-h-[56px]">
                   <div className="border-r border-gray-100 px-2 py-1 text-[10px] text-gray-400 font-medium text-right">
-                    {hour % 12 === 0 ? 12 : hour % 12}{hour < 12 ? 'am' : 'pm'}
+                    {hour === 'all-day' ? 'All day' : `${hour % 12 || 12}${hour < 12 ? 'am' : 'pm'}`}
                   </div>
                   {weekDays.map((d, di) => {
                     const key = toLocalDate(d);
                     const slotActs = (byDate[key] ?? []).filter((event) => {
                       if (!event.due_at) return false;
-                      return new Date(event.due_at).getHours() === hour;
+                      return event.due_date ? hour === 'all-day' : Number(dateTimeInput(event.due_at, timezone).slice(11, 13)) === hour;
                     });
                     return (
                       <div
@@ -450,7 +450,7 @@ export default function CalendarPage() {
                                 </span>
                                 {event.due_at && (
                                   <span className="text-[10px] text-gray-400">
-                                    {new Date(event.due_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                                    {event.due_date ? 'All day' : new Date(event.due_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: timezone })}
                                   </span>
                                 )}
                               </div>

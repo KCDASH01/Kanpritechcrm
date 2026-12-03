@@ -9,7 +9,10 @@ import { useAuthStore } from '@/store/authStore';
 import { scheduleAlertsApi, splitScheduleAlerts, type ScheduleAlertItem } from '@/lib/api/scheduleAlerts';
 import { activitiesApi } from '@/lib/api/activities';
 
-function fmtDue(iso?: string) {
+function fmtDue(iso?: string, dateOnly?: string | null) {
+  if (dateOnly) return new Date(dateOnly + 'T00:00:00Z').toLocaleDateString('en-IN', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+  });
   if (!iso) return '—';
   return new Date(iso).toLocaleString('en-IN', {
     day: 'numeric', month: 'short',
@@ -60,7 +63,7 @@ function AlertRow({
         </div>
         <p className="text-xs text-gray-500 truncate mt-0.5">{item.title}</p>
         <p className={`text-[11px] font-medium mt-1 ${isMissed ? 'text-red-600' : 'text-amber-700'}`}>
-          {isMissed ? '⚠ ' : '⏰ '}{fmtDue(item.due_at)}
+          {isMissed ? '⚠ ' : '⏰ '}{fmtDue(item.due_at, item.due_date)}
         </p>
       </div>
       {item.activity_id > 0 && (

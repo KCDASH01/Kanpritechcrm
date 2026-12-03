@@ -14,6 +14,7 @@ export interface FollowUp {
   phone?: string;
   title: string;
   due_at?: string;
+  due_date?: string | null;
   completed_at?: string;
   is_done: boolean;
   status: FollowUpStatus;

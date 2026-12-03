@@ -13,6 +13,7 @@ use App\Models\Lead;
 use App\Models\User;
 use App\Services\RevenueRecognitionService;
 use App\Services\LeadConversionRatioService;
+use App\Services\LeadFollowUp;
 use App\Services\TargetProgressService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -71,8 +72,8 @@ class DashboardController extends Controller
             ->sum('value');
 
         // Follow-up + meeting leads with a pending schedule (matches FollowUp / Meetings pages)
-        $overdueActs  = $this->countOverdueLeads($orgId, $assignedTo);
-        $dueTodayActs = $this->countDueTodayLeads($orgId, $assignedTo);
+        $overdueActs  = $this->countScheduledLeadsInWindow($request->user(), $assignedTo, 'overdue');
+        $dueTodayActs = $this->countScheduledLeadsInWindow($request->user(), $assignedTo, 'today');
 
         // ── Recent data ───────────────────────────────────────────────────────
         $recentLeads = Lead::where('organization_id', $orgId)
@@ -335,23 +336,13 @@ class DashboardController extends Controller
             ->id;
     }
 
-    private function countDueTodayLeads(string $orgId, ?int $assignedTo): int
+    private function countScheduledLeadsInWindow(User $viewer, ?int $assignedTo, string $window): int
     {
-        $dueToday = fn ($q) => $q->where('a.is_done', false)
-            ->where('a.due_at', '>=', now())
-            ->where('a.due_at', '<=', now()->endOfDay());
+        $schedule = app(LeadFollowUp::class);
+        $constraints = fn ($q) => $schedule->filter($q->where('a.is_done', false), $viewer, $window, 'a');
 
-        return $this->countScheduledLeads($orgId, $assignedTo, 'followup', 'task', $dueToday)
-            + $this->countScheduledLeads($orgId, $assignedTo, 'meeting', 'meeting', $dueToday);
-    }
-
-    private function countOverdueLeads(string $orgId, ?int $assignedTo): int
-    {
-        $overdue = fn ($q) => $q->where('a.is_done', false)
-            ->where('a.due_at', '<', now());
-
-        return $this->countScheduledLeads($orgId, $assignedTo, 'followup', 'task', $overdue)
-            + $this->countScheduledLeads($orgId, $assignedTo, 'meeting', 'meeting', $overdue);
+        return $this->countScheduledLeads($viewer->organization_id, $assignedTo, 'followup', 'task', $constraints)
+            + $this->countScheduledLeads($viewer->organization_id, $assignedTo, 'meeting', 'meeting', $constraints);
     }
 
     /** @param callable(\Illuminate\Database\Query\Builder): void $dueConstraints */
@@ -372,6 +363,7 @@ class DashboardController extends Controller
                 $sub->selectRaw('1')
                     ->from('activities as a')
                     ->whereColumn('a.subject_id', 'leads.id')
+                    ->whereColumn('a.organization_id', 'leads.organization_id')
                     ->where(function ($q) use ($subjectTypes) {
                         foreach ($subjectTypes as $type) {
                             $q->orWhere('a.subject_type', $type);
@@ -384,6 +376,7 @@ class DashboardController extends Controller
                         "a.id = (
                             SELECT a2.id FROM activities a2
                             WHERE a2.subject_id = leads.id
+                              AND a2.organization_id = leads.organization_id
                               AND a2.type = ?
                               AND a2.due_at IS NOT NULL
                               AND a2.deleted_at IS NULL

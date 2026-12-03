@@ -9,6 +9,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { leadsApi, leadWorkApi, type LeadWorkSession, type LeadPayload, type LeadTimelineEntry, type ConvertPayload, type LeadFilters, type LeadListResponse } from '@/lib/api/leads';
 import { LeadWhatsAppModal } from '@/components/leads/LeadWhatsAppModal';
 import { LeadWorkSummary, LastAttendedCell, workActivityOptions, workSortOptions } from '@/components/leads/LeadWorkSummary';
+import { FollowUpEditor, NextFollowUpCell } from '@/components/leads/NextFollowUp';
+import { nextZoneDay } from '@/lib/followUpDates';
 import { LeadWorkMode } from '@/components/leads/LeadWorkMode';
 import { LeadWorkReport } from '@/components/leads/LeadWorkReport';
 import { billingInvoicingApi } from '@/lib/api/billingInvoicing';
@@ -1056,6 +1058,8 @@ export default function LeadsPage() {
   const [resumeFocusPending, setResumeFocusPending] = useState(false);
   const [workModeOpen, setWorkModeOpen] = useState(false);
   const [workReportOpen, setWorkReportOpen] = useState(false);
+  const [followUpEditor, setFollowUpEditor] = useState<NonNullable<Lead['next_follow_up']> | null>(null);
+  const [followUpClock, setFollowUpClock] = useState(() => Date.now());
   const workBillingPermissions = useQuery({ queryKey: ['billing-invoicing-permissions'], queryFn: billingInvoicingApi.permissions,
     enabled: workModeOpen && !!user?.id });
 
@@ -1161,7 +1165,7 @@ export default function LeadsPage() {
   const { page: _page, include_work: _includeWork, ...workView } = listFilters;
   const { work_activity: _activity, activity_from: _activityFrom, activity_to: _activityTo, work_sort: _sort, ...summaryFilters } = workView;
   const workSummary = useQuery({ queryKey: ['lead-work', 'summary', ...workScope, summaryFilters],
-    queryFn: () => leadWorkApi.summary(summaryFilters), enabled: !!user?.id });
+    queryFn: () => leadWorkApi.summary(summaryFilters), enabled: !!user?.id, refetchOnMount: 'always' });
 
   function restoreWork(session: LeadWorkSession) {
     setWorkNotice(session.state === 'completed' ? 'All eligible leads in this saved queue have been attended or are no longer available.' : '');
@@ -1233,7 +1237,28 @@ export default function LeadsPage() {
     queryKey: leadListKey,
     queryFn:  () => leadsApi.list(listFilters),
     placeholderData: keepPreviousData,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
+  const followUpTimezone = workSummary.data?.timezone ?? user?.organization?.timezone ?? 'Asia/Kolkata';
+  const transitionAt = workSummary.data?.next_follow_up_transition_at;
+  useEffect(() => {
+    const now = Date.now();
+    const midnight = nextZoneDay(now, followUpTimezone);
+    const due = transitionAt ? Date.parse(transitionAt) : Infinity;
+    const refresh = () => {
+      setFollowUpClock(Date.now());
+      void qc.invalidateQueries({ queryKey: ['leads'] }, { cancelRefetch: false });
+      void qc.invalidateQueries({ queryKey: ['lead-work', 'summary'] }, { cancelRefetch: false });
+    };
+    const timer = window.setTimeout(refresh, Math.max(1000, Math.min(midnight, due >= followUpClock ? due : Infinity) - now + 1000));
+    const onVisibility = () => { if (document.visibilityState === 'visible') refresh(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [followUpClock, followUpTimezone, qc, transitionAt]);
   useEffect(() => {
     if (!resumeFocusPending || !resumeLeadId || isFetching || isPlaceholderData || !data?.data.some((lead) => lead.id === resumeLeadId)) return;
     const row = document.getElementById(`lead-row-${resumeLeadId}`);
@@ -1798,12 +1823,12 @@ export default function LeadsPage() {
         {/* Table */}
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm">
           {isLoading ? (
-            <SkeletonTable rows={6} cols={7} />
+            <SkeletonTable rows={6} cols={isManager ? 10 : 9} />
           ) : leads.length === 0 && !hasActiveFilters ? (
             <EmptyLeads onAdd={() => setModalLead(null)} canAdd={canCreateLead} />
           ) : (
             <div className="overflow-x-auto rounded-2xl">
-          <table className="min-w-[1100px] w-full" data-bulk-selection={isManager ? 'enabled' : 'disabled'}>
+          <table className="min-w-[1240px] w-full" data-bulk-selection={isManager ? 'enabled' : 'disabled'}>
                 <thead>
                   <tr className="bg-gray-50/80 border-b border-gray-100">
                     {isManager && (
@@ -1811,8 +1836,8 @@ export default function LeadsPage() {
                         <input type="checkbox" aria-label="Select all leads on this page" checked={currentPageFullySelected} onChange={toggleCurrentPage} className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500" />
                       </th>
                     )}
-                    {['Name', 'Requirement', 'Company', 'Contact', 'Status', 'Last Attended', 'Date', 'Actions'].map((h, hi, arr) => (
-                      <th key={h} className={`px-5 py-3.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider ${hi === 0 ? 'rounded-tl-2xl' : ''} ${hi === arr.length - 1 ? 'rounded-tr-2xl' : ''}`}>
+                    {['Name', 'Requirement', 'Company', 'Contact', 'Status', 'Last Attended', 'Next Follow-up', 'Date', 'Actions'].map((h, hi, arr) => (
+                      <th key={h} scope="col" className={`px-5 py-3.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider ${h === 'Next Follow-up' ? 'w-40 min-w-40 whitespace-nowrap' : ''} ${hi === 0 ? 'rounded-tl-2xl' : ''} ${hi === arr.length - 1 ? 'rounded-tr-2xl' : ''}`}>
                         {h}
                       </th>
                     ))}
@@ -1877,6 +1902,10 @@ export default function LeadsPage() {
                         <td className="whitespace-nowrap px-5 py-3.5 text-sm text-gray-600">
                           <LastAttendedCell attendance={lead.work_attendance} timezone={workSummary.data?.timezone ?? user?.organization?.timezone ?? 'Asia/Kolkata'} />
                         </td>
+                        <td className="px-5 py-3.5 text-sm">
+                          <NextFollowUpCell followUp={lead.next_follow_up} now={new Date(followUpClock)}
+                            onOpen={lead.next_follow_up ? () => setFollowUpEditor(lead.next_follow_up ?? null) : undefined} />
+                        </td>
 
                         {/* Date */}
                         <td className="px-5 py-3.5 text-sm text-gray-600 whitespace-nowrap">
@@ -1915,7 +1944,7 @@ export default function LeadsPage() {
                   </AnimatePresence>
                   {leads.length === 0 && hasActiveFilters && (
                     <tr>
-                      <td colSpan={isManager ? 9 : 8} className="px-5 py-10 text-center text-gray-400 text-sm">
+                      <td colSpan={isManager ? 10 : 9} className="px-5 py-10 text-center text-gray-400 text-sm">
                         No leads match your filters.
                         <button onClick={clearAllFilters} className="ml-2 text-indigo-600 hover:underline">Clear filters</button>
                       </td>
@@ -2066,6 +2095,7 @@ export default function LeadsPage() {
       )}
 
       {workModeOpen && workSession.data && <LeadWorkMode session={workSession.data} scope={workScope}
+        followUpNow={new Date(followUpClock)} onOpenFollowUp={setFollowUpEditor}
         onClose={() => setWorkModeOpen(false)}
         onSession={(session) => qc.setQueryData(workSessionKey, session)}
         onConvert={(lead) => { setWorkModeOpen(false); setConvertLead(lead); }}
@@ -2080,6 +2110,7 @@ export default function LeadsPage() {
         employees={isManager ? (teamMembers ?? []) : undefined}
         departments={showDepartmentFilters ? departmentCounts : undefined}
         canExport={['business', 'enterprise'].includes(importSubscription?.plan ?? '') && !importSubscription?.is_expired} />}
+      {followUpEditor && <FollowUpEditor key={followUpEditor.id} followUp={followUpEditor} canEdit={isManager} onClose={() => setFollowUpEditor(null)} />}
 
       {/* WhatsApp template modal */}
       {waLead && (

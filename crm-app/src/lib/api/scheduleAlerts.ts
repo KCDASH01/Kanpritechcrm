@@ -12,6 +12,7 @@ export interface ScheduleAlertItem {
   lead_name: string;
   title: string;
   due_at?: string;
+  due_date?: string | null;
   activity_id: number;
   company?: string;
 }
@@ -63,6 +64,7 @@ function mapFollowUp(item: FollowUp, state: ScheduleAlertState): ScheduleAlertIt
     lead_name:   item.lead_name,
     title:       item.title,
     due_at:      item.due_at,
+    due_date:    item.due_date,
     activity_id: item.activity_id,
     company:     item.company,
   };

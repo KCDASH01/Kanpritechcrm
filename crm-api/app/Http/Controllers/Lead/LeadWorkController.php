@@ -9,6 +9,7 @@ use App\Models\Activity;
 use App\Models\Lead;
 use App\Models\Note;
 use App\Services\LeadWorkAttendance;
+use App\Services\LeadFollowUp;
 use App\Services\LeadWorkQuery;
 use App\Services\LeadWorkReport;
 use App\Services\LeadWorkSessions;
@@ -58,21 +59,19 @@ class LeadWorkController extends Controller
         ]);
     }
 
-    public function detail(Request $request, Lead $lead, LeadWorkAttendance $attendance, LeadWorkQuery $query): JsonResponse
+    public function detail(Request $request, Lead $lead, LeadWorkAttendance $attendance, LeadWorkQuery $query, LeadFollowUp $followUp): JsonResponse
     {
         $viewer = $request->user();
         $lead = $attendance->leadFor($viewer, 'lead', $lead->id);
         $notes = Note::query()->where('organization_id', $viewer->organization_id)
             ->whereIn('notable_type', ['lead', Lead::class])->where('notable_id', $lead->id)->latest()->limit(20)
             ->get(['id', 'content', 'created_at']);
-        $due = Activity::query()->where('organization_id', $viewer->organization_id)
-            ->whereIn('subject_type', ['lead', Lead::class])->where('subject_id', $lead->id)
-            ->whereIn('type', ['task', 'call'])->whereNotNull('due_at')->where('is_done', false)->orderBy('due_at')->first(['id', 'title', 'due_at']);
+        $due = Activity::hydrate($followUp->next($followUp->pending($viewer)->where('subject_id', $lead->id))->get()->all())->first();
         $last = $query->events($viewer, $viewer->id)->where('lead_id', $lead->id)->latest()->orderByDesc('id')->first();
 
         return response()->json(['data' => [
             'lead' => new LeadResource($lead), 'notes' => $notes,
-            'followup' => $due ? ['title' => $due->title, 'at' => $due->due_at->toIso8601String()] : null,
+            'followup' => $due ? $followUp->payload($due, $viewer) + ['title' => $due->title] : null,
             'last_attended_at' => $last?->created_at?->toIso8601String(), 'timezone' => $query->today($viewer)->timezoneName,
         ]]);
     }
@@ -125,7 +124,7 @@ class LeadWorkController extends Controller
         return response()->json(['data' => $sessions->mutate($request->user(), $data)]);
     }
 
-    public function summary(Request $request, LeadWorkQuery $leads): JsonResponse
+    public function summary(Request $request, LeadWorkQuery $leads, LeadFollowUp $followUp): JsonResponse
     {
         $viewer = $request->user();
         $filters = $request->validate($leads->filterRules());
@@ -137,9 +136,12 @@ class LeadWorkController extends Controller
         $last = $leads->events($viewer, $viewer->id)
             ->whereIn('lead_id', $leads->filtered($viewer, [])->select('leads.id'))
             ->with('lead:id,first_name,last_name')->latest('created_at')->orderByDesc('id')->first();
+        $transition = $followUp->pending($viewer)->whereNull('activities.due_date')->where('activities.due_at', '>=', now())
+            ->whereIn('activities.subject_id', $leads->filtered($viewer, $filters)->select('leads.id'))->min('activities.due_at');
 
         return response()->json(['data' => [
             'counts' => $counts, 'timezone' => $leads->today($viewer)->timezoneName,
+            'next_follow_up_transition_at' => $transition ? \Illuminate\Support\Carbon::parse($transition, config('app.timezone'))->toIso8601String() : null,
             'last_attended' => $last?->lead ? [
                 'lead_id' => $last->lead_id, 'lead_name' => $last->lead->full_name,
                 'at' => $last->created_at->toIso8601String(), 'type' => $last->work_type,

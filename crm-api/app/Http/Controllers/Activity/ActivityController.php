@@ -11,7 +11,7 @@ use App\Models\Notification;
 use App\Services\LeadWorkAttendance;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Carbon;
+use App\Services\LeadFollowUp;
 
 class ActivityController extends Controller
 {
@@ -31,6 +31,15 @@ class ActivityController extends Controller
     {
         $query = Activity::where('organization_id', $this->orgId($request))
                          ->with(['assignedTo', 'createdBy']);
+        if ($request->user()->isEmployee()) {
+            $visible = Lead::where('organization_id', $this->orgId($request))
+                ->where('assigned_to', $request->user()->id)->select('id');
+            $query->where(fn ($scope) => $scope->whereNull('subject_type')
+                ->orWhereNull('subject_id')->orWhere('subject_id', 0)
+                ->orWhereNotIn('subject_type', LeadFollowUp::SUBJECTS)
+                ->orWhereNotIn('type', LeadFollowUp::TYPES)->orWhereNull('due_at')
+                ->orWhereIn('subject_id', $visible));
+        }
 
         if ($type = $request->input('type')) {
             $query->where('type', $type);
@@ -38,8 +47,8 @@ class ActivityController extends Controller
 
         if ($request->boolean('overdue')) {
             $query->where('is_done', false)
-                  ->whereNotNull('due_at')
-                  ->where('due_at', '<', now());
+                  ->whereNotNull('due_at');
+            app(LeadFollowUp::class)->filter($query->getQuery(), $request->user(), 'overdue');
         }
 
         if ($request->has('is_done')) {
@@ -49,7 +58,7 @@ class ActivityController extends Controller
         if ($subjectType = $request->input('subject_type')) {
             $morphClass = self::MORPH_MAP[$subjectType] ?? null;
             if ($morphClass) {
-                $query->where('subject_type', $morphClass);
+                $query->whereIn('subject_type', [$subjectType, $morphClass]);
             }
         }
 
@@ -61,12 +70,9 @@ class ActivityController extends Controller
             $query->where('assigned_to', $assignedTo);
         }
 
-        if ($from = $request->input('date_from')) {
-            $query->where('due_at', '>=', \Carbon\Carbon::parse($from)->startOfDay());
-        }
-
-        if ($to = $request->input('date_to')) {
-            $query->where('due_at', '<=', \Carbon\Carbon::parse($to)->endOfDay());
+        $dates = $request->validate(['date_from' => ['nullable', 'date'], 'date_to' => ['nullable', 'date']]);
+        if (!empty($dates['date_from']) || !empty($dates['date_to'])) {
+            app(LeadFollowUp::class)->betweenDays($query->getQuery(), $request->user(), $dates['date_from'] ?? null, $dates['date_to'] ?? null);
         }
 
         $query->orderBy(
@@ -110,8 +116,11 @@ class ActivityController extends Controller
             'is_done'         => false,
         ];
         $lead = $attendance->leadFor($request->user(), $morphClass, $attributes['subject_id']);
-        if ($lead && $attributes['due_at']) {
-            $attributes['due_at'] = Carbon::parse($attributes['due_at'], $request->user()->organization?->timezone ?: config('app.timezone'))->setTimezone(config('app.timezone'));
+        if (isset($validated['due_date'])) {
+            $attributes['due_date'] = $validated['due_date'];
+        }
+        if (($lead && $attributes['due_at']) || isset($attributes['due_date'])) {
+            $attributes = app(LeadFollowUp::class)->schedule($attributes, $request->user());
         }
         $created = true;
         $activity = $lead ? $attendance->write(
@@ -176,17 +185,19 @@ class ActivityController extends Controller
         $this->authorizeOrg($request, $activity);
 
         $validated  = $request->validated();
-        $morphClass = isset($validated['subject_type'])
+        $attendance->leadFor($request->user(), $activity->subject_type, $activity->subject_id);
+        $morphClass = array_key_exists('subject_type', $validated)
             ? (self::MORPH_MAP[$validated['subject_type']] ?? null)
-            : null;
+            : $activity->subject_type;
 
         $attendance->leadFor($request->user(), $activity->subject_type, $activity->subject_id);
         $attributes = array_merge($validated, ['subject_type' => $morphClass]);
-        $lead = $attendance->leadFor($request->user(), $morphClass, $validated['subject_id'] ?? $activity->subject_id);
+        $subjectId = array_key_exists('subject_id', $validated) ? $validated['subject_id'] : $activity->subject_id;
+        $lead = $attendance->leadFor($request->user(), $morphClass, $subjectId);
+        if ($lead || isset($attributes['due_date']) || ($activity->due_date && array_key_exists('due_at', $attributes))) {
+            $attributes = app(LeadFollowUp::class)->schedule($attributes, $request->user());
+        }
         if ($lead) {
-            if (! empty($attributes['due_at'])) {
-                $attributes['due_at'] = Carbon::parse($attributes['due_at'], $request->user()->organization?->timezone ?: config('app.timezone'))->setTimezone(config('app.timezone'));
-            }
             $attendance->write($request, $lead, 'activity-update', fn () => null, function (Lead $locked, ?string $key) use ($request, $attendance, $activity, $attributes) {
                 $current = Activity::query()->lockForUpdate()->findOrFail($activity->id);
                 $current->fill($attributes);
@@ -256,6 +267,9 @@ class ActivityController extends Controller
     {
         if ($activity->organization_id !== $this->orgId($request)) {
             abort(404);
+        }
+        if ($request->user()->isEmployee() && $activity->due_at && in_array($activity->type, LeadFollowUp::TYPES, true)) {
+            app(LeadWorkAttendance::class)->leadFor($request->user(), $activity->subject_type, $activity->subject_id);
         }
     }
 }

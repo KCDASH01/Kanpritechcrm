@@ -4,6 +4,8 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { useQueryClient } from '@tanstack/react-query';
 import { activitiesApi } from '@/lib/api/activities';
+import { dateInZone } from '@/lib/followUpDates';
+import { useAuthStore } from '@/store/authStore';
 import type { Activity } from '@/types';
 
 interface Props {
@@ -16,27 +18,31 @@ const TYPE_ICONS: Record<string, string> = {
   call: '📞', email: '✉️', meeting: '🤝', task: '✓', note: '📝', deadline: '🚩',
 };
 
-function classifyDue(dueAt?: string): 'overdue' | 'today' | 'upcoming' | null {
-  if (!dueAt) return null;
-  const d    = new Date(dueAt);
-  const now  = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
-  if (d < now)       return 'overdue';
-  if (d < tomorrow)  return 'today';
+function classifyDue(activity: Activity, now: Date, timezone: string): 'overdue' | 'today' | 'upcoming' | null {
+  if (!activity.due_at) return null;
+  const due = new Date(activity.due_at);
+  const day = activity.due_date ?? dateInZone(due, timezone);
+  const today = dateInZone(now, timezone);
+  if (day < today || (!activity.due_date && due < now)) return 'overdue';
+  if (day === today) return 'today';
   return 'upcoming';
 }
 
-function formatDue(dueAt: string): string {
+function formatDue(dueAt: string, dateOnly: string | null | undefined, timezone: string): string {
+  if (dateOnly) return new Date(dateOnly + 'T00:00:00Z').toLocaleDateString('en-IN', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+  });
   const d = new Date(dueAt);
   return d.toLocaleString('en-IN', {
     day: 'numeric', month: 'short',
-    hour: '2-digit', minute: '2-digit',
+    hour: '2-digit', minute: '2-digit', timeZone: timezone,
   });
 }
 
 export function RemindersCard({ reminders, queryKey, canManage }: Props) {
   const qc = useQueryClient();
+  const timezone = useAuthStore(state => state.user?.organization?.timezone) || 'Asia/Kolkata';
+  const now = new Date();
   const [marking, setMarking] = useState<number | null>(null);
 
   const handleMarkDone = async (id: number) => {
@@ -51,7 +57,7 @@ export function RemindersCard({ reminders, queryKey, canManage }: Props) {
     }
   };
 
-  const overdueCount = reminders.filter(r => classifyDue(r.due_at) === 'overdue').length;
+  const overdueCount = reminders.filter(r => classifyDue(r, now, timezone) === 'overdue').length;
 
   return (
     <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
@@ -104,7 +110,7 @@ export function RemindersCard({ reminders, queryKey, canManage }: Props) {
       ) : (
         <div className="divide-y divide-gray-50 max-h-[320px] overflow-y-auto">
           {reminders.map((rem) => {
-            const status = classifyDue(rem.due_at);
+            const status = classifyDue(rem, now, timezone);
             const rowBg =
               status === 'overdue'  ? 'bg-red-50/60 hover:bg-red-50' :
               status === 'today'    ? 'bg-amber-50/50 hover:bg-amber-50' :
@@ -131,7 +137,7 @@ export function RemindersCard({ reminders, queryKey, canManage }: Props) {
                                               'text-gray-400'
                       }`}>
                         {status === 'overdue' ? '⚠ ' : status === 'today' ? '⏰ ' : ''}
-                        {formatDue(rem.due_at)}
+                        {formatDue(rem.due_at, rem.due_date, timezone)}
                       </span>
                     )}
                     {rem.assigned_to && canManage && (

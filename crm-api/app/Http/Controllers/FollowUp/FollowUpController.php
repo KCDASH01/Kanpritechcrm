@@ -6,16 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\FollowUpResource;
 use App\Models\Activity;
 use App\Models\Lead;
+use App\Services\LeadFollowUp;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class FollowUpController extends Controller
 {
-    /** @var list<string> */
-    private const LEAD_SUBJECT_TYPES = ['lead', Lead::class];
-
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, LeadFollowUp $followUp): JsonResponse
     {
         $orgId     = $request->user()->organization_id;
         $user      = $request->user();
@@ -44,58 +42,40 @@ class FollowUpController extends Controller
         }
 
         if ($status = $request->input('status')) {
-            $this->applyFollowUpActivityExists($query, function ($q) use ($status) {
+            $this->applyFollowUpActivityExists($query, $request, function ($q) use ($status, $user, $followUp) {
                 match ($status) {
-                    'done'    => $q->where('a.is_done', true),
-                    'overdue' => $q->where('a.is_done', false)->where('a.due_at', '<', now()),
-                    'pending' => $q->where('a.is_done', false)->where('a.due_at', '>=', now()),
+                    'done'    => $q->where('activities.is_done', true),
+                    'overdue' => $followUp->filter($q->where('activities.is_done', false), $user, 'overdue'),
+                    'pending' => $q->where('activities.is_done', false)
+                        ->where(fn ($window) => $followUp->filter($window, $user, 'today')
+                            ->orWhere(fn ($future) => $followUp->filter($future, $user, 'upcoming'))),
                     default   => null,
                 };
             });
         }
 
         if ($due = $request->input('due')) {
-            $this->applyFollowUpActivityExists($query, function ($q) use ($due) {
+            $this->applyFollowUpActivityExists($query, $request, function ($q) use ($due, $user, $followUp) {
                 match ($due) {
-                    'today' => $q->where('a.is_done', false)
-                        ->where('a.due_at', '>=', now())
-                        ->where('a.due_at', '<=', now()->endOfDay()),
+                    'today', 'overdue' => $followUp->filter($q->where('activities.is_done', false), $user, $due),
                     // Pending items due within 30 minutes — used by My Schedule to
                     // surface a lead 5 minutes before due_at on the client.
-                    'soon' => $q->where('a.is_done', false)
-                        ->where('a.due_at', '>=', now()->subMinute())
-                        ->where('a.due_at', '<=', now()->addMinutes(30)),
-                    'overdue' => $q->where('a.is_done', false)
-                        ->where('a.due_at', '<', now()),
+                    'soon' => $q->where('activities.is_done', false)->whereNull('activities.due_date')
+                        ->whereBetween('activities.due_at', [now()->subMinute(), now()->addMinutes(30)]),
                     default => null,
                 };
             });
         }
 
-        $query->orderByDesc('updated_at');
+        $query->select('leads.*')->selectSub($this->preferredTask($request), 'follow_up_activity_id')->orderByDesc('updated_at');
 
         $leads = $query->paginate($request->input('per_page', 20));
 
-        $leadIds = $leads->getCollection()->pluck('id');
-
-        // Prefer the current open follow-up; fall back to the latest completed one.
-        $activities = Activity::whereIn('subject_id', $leadIds)
-            ->where(function ($q) {
-                foreach (self::LEAD_SUBJECT_TYPES as $type) {
-                    $q->orWhere('subject_type', $type);
-                }
-            })
-            ->where('type', 'task')
-            ->whereNotNull('due_at')
-            ->orderBy('is_done')
-            ->orderByDesc('updated_at')
-            ->orderByDesc('created_at')
-            ->get()
-            ->unique('subject_id')
-            ->keyBy('subject_id');
+        $activities = Activity::hydrate($followUp->scheduled($user)->where('type', 'task')
+            ->whereIn('id', $leads->pluck('follow_up_activity_id')->filter())->get()->all())->keyBy('id');
 
         $leads->getCollection()->transform(function (Lead $lead) use ($activities) {
-            $lead->setRelation('followUpActivity', $activities->get($lead->id));
+            $lead->setRelation('followUpActivity', $activities->get($lead->follow_up_activity_id));
 
             return $lead;
         });
@@ -111,39 +91,20 @@ class FollowUpController extends Controller
         ]);
     }
 
-    /** @param callable(\Illuminate\Database\Query\Builder): void $constraints */
-    private function applyFollowUpActivityExists(Builder $query, callable $constraints): void
+    private function applyFollowUpActivityExists(Builder $query, Request $request, callable $constraints): void
     {
-        $subjectTypes = self::LEAD_SUBJECT_TYPES;
-        $leadClass    = Lead::class;
+        $sub = app(LeadFollowUp::class)->scheduled($request->user())
+            ->where('activities.id', '=', $this->preferredTask($request))->selectRaw('1');
+        $constraints($sub);
+        $query->whereExists($sub);
+    }
 
-        $query->whereExists(function ($sub) use ($constraints, $subjectTypes, $leadClass) {
-            $sub->selectRaw('1')
-                ->from('activities as a')
-                ->whereColumn('a.subject_id', 'leads.id')
-                ->where(function ($q) use ($subjectTypes) {
-                    foreach ($subjectTypes as $type) {
-                        $q->orWhere('a.subject_type', $type);
-                    }
-                })
-                ->where('a.type', 'task')
-                ->whereNotNull('a.due_at')
-                ->whereNull('a.deleted_at')
-                ->whereRaw(
-                    "a.id = (
-                        SELECT a2.id FROM activities a2
-                        WHERE a2.subject_id = leads.id
-                          AND a2.type = 'task'
-                          AND a2.due_at IS NOT NULL
-                          AND a2.deleted_at IS NULL
-                          AND (a2.subject_type = ? OR a2.subject_type = ?)
-                        ORDER BY a2.is_done ASC, a2.updated_at DESC, a2.created_at DESC
-                        LIMIT 1
-                    )",
-                    [$subjectTypes[0], $leadClass]
-                );
-
-            $constraints($sub);
-        });
+    private function preferredTask(Request $request): \Illuminate\Database\Query\Builder
+    {
+        return app(LeadFollowUp::class)->scheduled($request->user())->where('type', 'task')
+            ->whereColumn('activities.subject_id', 'leads.id')->orderBy('activities.is_done')
+            ->orderByRaw('CASE WHEN activities.is_done = 0 THEN activities.due_at END')
+            ->orderByRaw('CASE WHEN activities.is_done = 0 THEN activities.id END')
+            ->orderByDesc('activities.updated_at')->orderByDesc('activities.id')->limit(1)->select('activities.id');
     }
 }
